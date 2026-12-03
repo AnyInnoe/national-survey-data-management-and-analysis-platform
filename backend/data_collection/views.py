@@ -18,7 +18,11 @@ from accounts.access import (
     assigned_field_area_ids,
     field_officer_survey_ids,
 )
-from accounts.permissions import DataCollectionPermission, SurveyScopedPermission
+from accounts.permissions import (
+    DataCollectionPermission,
+    InterviewPermission,
+    SurveyScopedPermission,
+)
 
 from .models import (
     CleaningAction,
@@ -28,6 +32,7 @@ from .models import (
     Household,
     Interview,
     InterviewResponse,
+    InterviewReview,
     Respondent,
     SamplingUnit,
 )
@@ -447,7 +452,7 @@ class RespondentViewSet(ModelViewSet):
 
 class InterviewViewSet(ModelViewSet):
     serializer_class = InterviewSerializer
-    permission_classes = [DataCollectionPermission]
+    permission_classes = [InterviewPermission]
 
     def get_queryset(self):
         queryset = Interview.objects.select_related(
@@ -456,7 +461,7 @@ class InterviewViewSet(ModelViewSet):
             "household__sampling_unit",
             "household__sampling_unit__geography_area",
             "questionnaire",
-        )
+        ).prefetch_related("reviews")
         queryset = _scope_to_field_assignments(
             queryset,
             self.request.user,
@@ -467,6 +472,56 @@ class InterviewViewSet(ModelViewSet):
         if survey_id:
             queryset = queryset.filter(survey_id=survey_id)
         return queryset
+
+    @action(detail=True, methods=["post"])
+    def review(self, request, pk=None):
+        interview = self.get_object()
+        decision = request.data.get("decision")
+        note = request.data.get("note", "")
+        if decision not in InterviewReview.Decision.values:
+            return Response({"detail": "Choose approved or needs_revision."}, status=400)
+        if not isinstance(note, str):
+            return Response({"detail": "The review note must be text."}, status=400)
+        if decision == InterviewReview.Decision.NEEDS_REVISION and not note.strip():
+            return Response(
+                {"detail": "A note is required when requesting revisions."},
+                status=400,
+            )
+        if interview.status != Interview.Status.COMPLETED:
+            return Response(
+                {"detail": "Only completed interviews can be reviewed."},
+                status=400,
+            )
+        if interview.review_status != Interview.ReviewStatus.PENDING:
+            return Response(
+                {"detail": "This interview is not awaiting review."},
+                status=400,
+            )
+
+        with transaction.atomic():
+            InterviewReview.objects.create(
+                interview=interview,
+                reviewer=request.user,
+                decision=decision,
+                note=note.strip(),
+            )
+            interview.review_status = decision
+            interview.review_note = note.strip()
+            interview.reviewed_by = request.user
+            interview.reviewed_at = timezone.now()
+            update_fields = [
+                "review_status",
+                "review_note",
+                "reviewed_by",
+                "reviewed_at",
+                "updated_at",
+            ]
+            if decision == InterviewReview.Decision.NEEDS_REVISION:
+                interview.status = Interview.Status.IN_PROGRESS
+                update_fields.append("status")
+            interview.save(update_fields=update_fields)
+
+        return Response(InterviewSerializer(interview).data)
 
     @action(detail=True, methods=["get", "put"], url_path="session")
     def session(self, request, pk=None):
@@ -558,7 +613,21 @@ class InterviewViewSet(ModelViewSet):
             if complete:
                 interview.status = Interview.Status.COMPLETED
                 interview.completed_at = timezone.now()
-                interview.save(update_fields=["status", "completed_at", "updated_at"])
+                interview.review_status = Interview.ReviewStatus.PENDING
+                interview.review_note = ""
+                interview.reviewed_by = None
+                interview.reviewed_at = None
+                interview.save(
+                    update_fields=[
+                        "status",
+                        "completed_at",
+                        "review_status",
+                        "review_note",
+                        "reviewed_by",
+                        "reviewed_at",
+                        "updated_at",
+                    ]
+                )
             elif interview.status == Interview.Status.NOT_STARTED:
                 interview.status = Interview.Status.IN_PROGRESS
                 interview.save(update_fields=["status", "updated_at"])

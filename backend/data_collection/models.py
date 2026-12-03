@@ -326,6 +326,12 @@ class Interview(models.Model):
         IN_PROGRESS = "in_progress", "In progress"
         COMPLETED = "completed", "Completed"
 
+    class ReviewStatus(models.TextChoices):
+        NOT_SUBMITTED = "not_submitted", "Not submitted"
+        PENDING = "pending", "Pending review"
+        APPROVED = "approved", "Approved"
+        NEEDS_REVISION = "needs_revision", "Needs revision"
+
     survey = models.ForeignKey(
         Survey,
         on_delete=models.CASCADE,
@@ -348,6 +354,20 @@ class Interview(models.Model):
         choices=Status.choices,
         default=Status.IN_PROGRESS,
     )
+    review_status = models.CharField(
+        max_length=20,
+        choices=ReviewStatus.choices,
+        default=ReviewStatus.NOT_SUBMITTED,
+    )
+    review_note = models.TextField(blank=True)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="reviewed_interviews",
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
     started_at = models.DateTimeField(default=timezone.now)
     completed_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -358,6 +378,34 @@ class Interview(models.Model):
 
     def __str__(self):
         return f"Interview {self.pk} · {self.household.household_id}"
+
+
+class InterviewReview(models.Model):
+    class Decision(models.TextChoices):
+        APPROVED = "approved", "Approved"
+        NEEDS_REVISION = "needs_revision", "Needs revision"
+
+    interview = models.ForeignKey(
+        Interview,
+        on_delete=models.CASCADE,
+        related_name="reviews",
+    )
+    reviewer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="interview_review_events",
+    )
+    decision = models.CharField(max_length=20, choices=Decision.choices)
+    note = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+
+    def __str__(self):
+        return f"Interview {self.interview_id} · {self.get_decision_display()}"
 
 
 class InterviewResponse(models.Model):

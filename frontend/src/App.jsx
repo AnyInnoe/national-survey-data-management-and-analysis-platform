@@ -1466,6 +1466,8 @@ function DataCollection({ userId }) {
   const [loadingSurveys, setLoadingSurveys] = useState(true)
   const [loadingInterviews, setLoadingInterviews] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [reviewingInterviewId, setReviewingInterviewId] = useState(null)
+  const [reviewNotes, setReviewNotes] = useState({})
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [activeInterviewId, setActiveInterviewId] = useState(null)
@@ -1565,6 +1567,33 @@ function DataCollection({ userId }) {
       setError(requestError.message)
     } finally {
       setSaving(false)
+    }
+  }
+
+  async function submitReview(interview, decision) {
+    const note = (reviewNotes[interview.id] || '').trim()
+    if (decision === 'needs_revision' && !note) {
+      setError('Add a note before requesting revisions.')
+      return
+    }
+    setError('')
+    setMessage('')
+    setReviewingInterviewId(interview.id)
+    try {
+      const updatedInterview = await apiRequest(
+        API_BASE_URL + '/interviews/' + interview.id + '/review/',
+        { method: 'POST', body: { decision, note } },
+      )
+      setInterviews((current) => current.map((item) => (
+        item.id === updatedInterview.id ? updatedInterview : item
+      )))
+      setMessage(decision === 'approved'
+        ? 'Interview approved.'
+        : 'Interview returned for revision.')
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setReviewingInterviewId(null)
     }
   }
 
@@ -1683,25 +1712,57 @@ function DataCollection({ userId }) {
         <h3>Interviews for selected survey</h3>
         <div className="table-scroll">
           <table>
-            <thead><tr><th>Interview</th><th>Household</th><th>Status</th><th>Started</th><th>Action</th></tr></thead>
+            <thead><tr><th>Interview</th><th>Household</th><th>Status</th><th>Review</th><th>Started</th><th>Action</th></tr></thead>
             <tbody>
               {loadingInterviews ? (
-                <tr><td colSpan="5" className="empty-state">Loading interviews...</td></tr>
+                <tr><td colSpan="6" className="empty-state">Loading interviews...</td></tr>
               ) : interviews.map((interview) => (
                 <tr key={interview.id}>
                   <td>INT-{String(interview.id).padStart(6, '0')}</td>
                   <td>{interview.household_id}</td>
                   <td><span className={'status-badge ' + interview.status}>{formatStatus(interview.status)}</span></td>
+                  <td>
+                    {formatStatus(interview.review_status)}
+                    {interview.review_note && <div className="empty-state">{interview.review_note}</div>}
+                  </td>
                   <td>{interview.started_at ? new Date(interview.started_at).toLocaleString() : '—'}</td>
                   <td>
-                    {interview.status === 'completed'
+                    {interview.can_review ? (
+                      <div style={{ display: 'grid', gap: '6px', minWidth: '180px' }}>
+                        <button
+                          className="secondary-button"
+                          type="button"
+                          disabled={reviewingInterviewId === interview.id}
+                          onClick={() => submitReview(interview, 'approved')}
+                        >
+                          Approve
+                        </button>
+                        <input
+                          aria-label={'Revision note for interview ' + interview.id}
+                          placeholder="Reason for revision"
+                          value={reviewNotes[interview.id] || ''}
+                          onChange={(event) => setReviewNotes((current) => ({
+                            ...current,
+                            [interview.id]: event.target.value,
+                          }))}
+                        />
+                        <button
+                          className="secondary-button"
+                          type="button"
+                          disabled={reviewingInterviewId === interview.id}
+                          onClick={() => submitReview(interview, 'needs_revision')}
+                        >
+                          Request revision
+                        </button>
+                      </div>
+                    ) : interview.status === 'completed'
                       ? <span className="empty-state" style={{ padding: 0 }}>Submitted</span>
                       : <button className="secondary-button" type="button" onClick={() => setActiveInterviewId(interview.id)}>Resume interview</button>}
                   </td>
                 </tr>
               ))}
               {!loadingInterviews && interviews.length === 0 && (
-                <tr><td colSpan="5" className="empty-state">No interviews for this survey yet.</td></tr>
+                <tr><td colSpan="6" className="empty-state">No interviews for this survey yet.</td></tr>
               )}
             </tbody>
           </table>

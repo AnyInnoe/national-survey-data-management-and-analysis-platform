@@ -16,6 +16,7 @@ from .models import (
     GeographyArea,
     Household,
     Interview,
+    InterviewReview,
     InterviewResponse,
     SamplingUnit,
 )
@@ -150,6 +151,99 @@ class InterviewValidationTests(TestCase):
             InterviewResponse.objects.get(interview=self.interview, question=self.question).answer,
             10,
         )
+        self.assertEqual(self.interview.review_status, Interview.ReviewStatus.PENDING)
+
+    def complete_interview(self):
+        return self.client.put(
+            f"/api/interviews/{self.interview.pk}/session/",
+            {
+                "answers": [{"question": self.question.pk, "answer": 2}],
+                "complete": True,
+            },
+            format="json",
+        )
+
+    def create_reviewer_client(self):
+        reviewer = User.objects.create_user(username="survey-supervisor", password="test-password")
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=reviewer,
+            role=OrganizationMembership.Role.SUPERVISOR,
+        )
+        SurveyMembership.objects.create(
+            survey=self.survey,
+            user=reviewer,
+            role=SurveyMembership.Role.SUPERVISOR,
+        )
+        client = APIClient()
+        client.force_authenticate(reviewer)
+        return client
+
+    def test_supervisor_can_approve_completed_interview(self):
+        self.assertEqual(self.complete_interview().status_code, 200)
+        reviewer_client = self.create_reviewer_client()
+
+        response = reviewer_client.post(
+            f"/api/interviews/{self.interview.pk}/review/",
+            {"decision": "approved"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["review_status"], Interview.ReviewStatus.APPROVED)
+        self.assertTrue(response.data["can_review"] is False)
+        self.assertEqual(
+            InterviewReview.objects.get(interview=self.interview).decision,
+            InterviewReview.Decision.APPROVED,
+        )
+
+    def test_revision_requires_note_and_resubmission_resets_review(self):
+        self.assertEqual(self.complete_interview().status_code, 200)
+        reviewer_client = self.create_reviewer_client()
+        review_url = f"/api/interviews/{self.interview.pk}/review/"
+
+        missing_note = reviewer_client.post(
+            review_url,
+            {"decision": "needs_revision"},
+            format="json",
+        )
+        self.assertEqual(missing_note.status_code, 400)
+
+        returned = reviewer_client.post(
+            review_url,
+            {"decision": "needs_revision", "note": "Check the household count."},
+            format="json",
+        )
+        self.assertEqual(returned.status_code, 200)
+        self.assertEqual(returned.data["status"], Interview.Status.IN_PROGRESS)
+        self.assertEqual(returned.data["review_status"], Interview.ReviewStatus.NEEDS_REVISION)
+
+        resubmitted = self.complete_interview()
+        self.assertEqual(resubmitted.status_code, 200)
+        self.interview.refresh_from_db()
+        self.assertEqual(self.interview.review_status, Interview.ReviewStatus.PENDING)
+        self.assertEqual(self.interview.review_note, "")
+        self.assertIsNone(self.interview.reviewed_by)
+        self.assertEqual(self.interview.reviews.count(), 1)
+
+    def test_field_officer_cannot_review_and_invalid_decisions_are_rejected(self):
+        self.assertEqual(self.complete_interview().status_code, 200)
+        review_url = f"/api/interviews/{self.interview.pk}/review/"
+
+        forbidden = self.client.post(
+            review_url,
+            {"decision": "approved"},
+            format="json",
+        )
+        self.assertEqual(forbidden.status_code, 403)
+
+        reviewer_client = self.create_reviewer_client()
+        invalid = reviewer_client.post(
+            review_url,
+            {"decision": "discard"},
+            format="json",
+        )
+        self.assertEqual(invalid.status_code, 400)
 
     def test_hidden_required_question_does_not_block_completion(self):
         dependent_question = Question.objects.create(

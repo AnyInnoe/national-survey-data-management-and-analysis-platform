@@ -65,6 +65,18 @@ class DataCollectionPermission(SurveyScopedPermission):
     write_roles = DATA_COLLECTION_ROLES
 
 
+class InterviewPermission(DataCollectionPermission):
+    def has_object_permission(self, request, view, obj):
+        if getattr(view, "action", None) == "review":
+            survey = survey_for_object(obj)
+            return bool(
+                survey
+                and can_access_survey(request.user, survey)
+                and has_survey_role(request.user, survey, SURVEY_MANAGEMENT_ROLES)
+            )
+        return super().has_object_permission(request, view, obj)
+
+
 class OrganizationMembershipPermission(BasePermission):
     def has_permission(self, request, view):
         if not request.user.is_authenticated:

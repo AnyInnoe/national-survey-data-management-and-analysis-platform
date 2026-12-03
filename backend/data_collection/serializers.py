@@ -1,6 +1,11 @@
 from rest_framework import serializers
 
-from accounts.access import field_officer_survey_ids
+from accounts.access import (
+    can_access_survey,
+    field_officer_survey_ids,
+    has_survey_role,
+)
+from accounts.permissions import SURVEY_MANAGEMENT_ROLES
 from surveys.models import Questionnaire
 
 from .models import (
@@ -9,6 +14,7 @@ from .models import (
     GeographyArea,
     Household,
     Interview,
+    InterviewReview,
     Respondent,
     SamplingUnit,
 )
@@ -439,8 +445,28 @@ class RespondentSerializer(serializers.ModelSerializer):
         return household
 
 
+class InterviewReviewSerializer(serializers.ModelSerializer):
+    reviewer_username = serializers.CharField(
+        source="reviewer.username",
+        read_only=True,
+        allow_null=True,
+    )
+
+    class Meta:
+        model = InterviewReview
+        fields = ["id", "decision", "note", "reviewer_username", "created_at"]
+        read_only_fields = fields
+
+
 class InterviewSerializer(serializers.ModelSerializer):
     household_id = serializers.CharField(source="household.household_id", read_only=True)
+    can_review = serializers.SerializerMethodField()
+    reviewed_by_username = serializers.CharField(
+        source="reviewed_by.username",
+        read_only=True,
+        allow_null=True,
+    )
+    reviews = InterviewReviewSerializer(many=True, read_only=True)
 
     class Meta:
         model = Interview
@@ -451,12 +477,47 @@ class InterviewSerializer(serializers.ModelSerializer):
             "household",
             "household_id",
             "status",
+            "review_status",
+            "review_note",
+            "reviewed_by_username",
+            "reviewed_at",
+            "reviews",
+            "can_review",
             "started_at",
             "completed_at",
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "questionnaire", "household_id", "created_at", "updated_at"]
+        read_only_fields = [
+            "id",
+            "questionnaire",
+            "household_id",
+            "status",
+            "review_status",
+            "review_note",
+            "reviewed_by_username",
+            "reviewed_at",
+            "reviews",
+            "can_review",
+            "completed_at",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_can_review(self, interview):
+        request = self.context.get("request")
+        if request is None or not request.user.is_authenticated:
+            return False
+        return bool(
+            interview.status == Interview.Status.COMPLETED
+            and interview.review_status == Interview.ReviewStatus.PENDING
+            and can_access_survey(request.user, interview.survey)
+            and has_survey_role(
+                request.user,
+                interview.survey,
+                SURVEY_MANAGEMENT_ROLES,
+            )
+        )
 
     def validate(self, attrs):
         household = attrs.get("household", getattr(self.instance, "household", None))

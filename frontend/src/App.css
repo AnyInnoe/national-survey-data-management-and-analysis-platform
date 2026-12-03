@@ -139,6 +139,86 @@
   font-size: 15px;
 }
 
+.auth-screen {
+  min-height: 100vh;
+  padding: 24px;
+  display: grid;
+  place-items: center;
+  background: #f5f7fa;
+}
+
+.auth-card {
+  width: min(420px, 100%);
+  padding: 28px;
+  background: #fff;
+  border: 1px solid #e1e6ea;
+  border-radius: 10px;
+  box-shadow: 0 12px 36px rgb(25 42 54 / 8%);
+}
+
+.auth-brand {
+  min-height: auto;
+  padding: 0;
+  border: 0;
+  color: #263238;
+}
+
+.auth-card h1 {
+  margin: 28px 0 6px;
+  color: #202a30;
+  font-size: 24px;
+}
+
+.auth-card > p {
+  margin: 0 0 22px;
+  color: #74818a;
+  font-size: 13px;
+}
+
+.auth-form {
+  display: grid;
+  gap: 16px;
+}
+
+.auth-form label {
+  display: grid;
+  gap: 7px;
+  color: #34434b;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.auth-form input {
+  min-height: 42px;
+  padding: 0 11px;
+  border: 1px solid #cbd4da;
+  border-radius: 5px;
+  font: inherit;
+}
+
+.auth-form input:focus {
+  outline: 2px solid #91b9d1;
+  outline-offset: 1px;
+}
+
+.auth-error {
+  color: #a33b36;
+  font-size: 13px;
+}
+
+.auth-global-error {
+  position: fixed;
+  z-index: 1;
+  top: 12px;
+  left: 50%;
+  max-width: calc(100% - 24px);
+  padding: 10px 14px;
+  transform: translateX(-50%);
+  background: #fff;
+  border: 1px solid #e1b5b2;
+  border-radius: 5px;
+}
+
 @media (max-width: 760px) {
   .sidebar {
     width: 190px;
@@ -510,6 +590,59 @@
   margin: 0;
   color: #718087;
   font-size: 12px;
+}
+
+.offline-draft-panel {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid #dce5e8;
+  border-radius: 8px;
+  background: #f7fafb;
+  color: #526169;
+  font-size: 12px;
+}
+
+.offline-draft-panel > div:first-child {
+  display: grid;
+  gap: 4px;
+}
+
+.offline-draft-panel p {
+  margin: 0;
+  color: #718087;
+}
+
+.offline-draft-form,
+.offline-draft-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px;
+}
+
+.offline-draft-form label {
+  display: grid;
+  flex: 1 1 240px;
+  gap: 5px;
+}
+
+.offline-draft-form input {
+  min-height: 38px;
+  padding: 8px 10px;
+  border: 1px solid #d9e0e4;
+  border-radius: 5px;
+  background: #fff;
+  color: #34434b;
+  font: inherit;
+}
+
+.offline-draft-form p {
+  flex-basis: 100%;
+}
+
+.offline-draft-status {
+  justify-content: space-between;
 }
 
 .interview-section {

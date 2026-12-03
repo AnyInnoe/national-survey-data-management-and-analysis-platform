@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 backend/.venv/
 **/.env
+!**/.env.example
 backend/db.sqlite3
 
 # Frontend
@@ -11,3 +12,4 @@ frontend/dist/
 .venv/
 **/.env.*
 .vscode/
+!backend/.env.example

@@ -21,6 +21,11 @@ class GeneratedReport(models.Model):
         on_delete=models.SET_NULL,
         related_name="generated_reports",
     )
+    survey_scope = models.ManyToManyField(
+        Survey,
+        blank=True,
+        related_name="scoped_reports",
+    )
     survey_name = models.CharField(max_length=200)
     data_snapshot = models.JSONField(default=list)
     summary = models.JSONField(default=dict)

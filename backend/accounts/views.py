@@ -10,10 +10,13 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet
 
-from .models import UserProfile
+from .models import Organization, OrganizationMembership, UserProfile
+from .access import can_create_survey, organization_role
+from .permissions import OrganizationMembershipPermission
 from .serializers import (
     AccountSettingsSerializer,
     ChangePasswordSerializer,
+    OrganizationMembershipSerializer,
     ROLE_NAMES,
     UserAdminSerializer,
     UserRoleField,
@@ -21,6 +24,51 @@ from .serializers import (
 
 
 User = get_user_model()
+
+
+class OrganizationListView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        organizations = Organization.objects.filter(is_active=True)
+        if not request.user.is_staff and not request.user.is_superuser:
+            organizations = organizations.filter(
+                memberships__user=request.user,
+                memberships__is_active=True,
+            )
+
+        return Response([
+            {
+                "id": organization.pk,
+                "name": organization.name,
+                "slug": organization.slug,
+                "role": organization_role(request.user, organization),
+                "can_create_surveys": can_create_survey(request.user, organization),
+            }
+            for organization in organizations.distinct()
+        ])
+
+
+class OrganizationMembershipViewSet(ModelViewSet):
+    serializer_class = OrganizationMembershipSerializer
+    permission_classes = [OrganizationMembershipPermission]
+    http_method_names = ["get", "post", "patch", "head", "options"]
+
+    def get_queryset(self):
+        queryset = OrganizationMembership.objects.select_related(
+            "organization",
+            "user",
+        )
+        if self.request.user.is_staff or self.request.user.is_superuser:
+            return queryset
+
+        admin_organizations = OrganizationMembership.objects.filter(
+            user=self.request.user,
+            is_active=True,
+            role__in=("owner", "admin"),
+            organization__is_active=True,
+        ).values("organization_id")
+        return queryset.filter(organization_id__in=admin_organizations)
 
 
 class UserAdminViewSet(ModelViewSet):

@@ -3,6 +3,7 @@ from django.contrib.auth.models import Group
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 
+from .models import OrganizationMembership
 
 User = get_user_model()
 ROLE_CHOICES = (
@@ -134,3 +135,62 @@ class AccountSettingsSerializer(serializers.Serializer):
 class ChangePasswordSerializer(serializers.Serializer):
     current_password = serializers.CharField(write_only=True, trim_whitespace=False)
     new_password = serializers.CharField(write_only=True, trim_whitespace=False)
+
+
+class OrganizationMembershipSerializer(serializers.ModelSerializer):
+    username = serializers.CharField(source="user.username", read_only=True)
+
+    class Meta:
+        model = OrganizationMembership
+        fields = [
+            "id",
+            "organization",
+            "user",
+            "username",
+            "role",
+            "is_active",
+            "created_at",
+        ]
+        read_only_fields = ["id", "username", "created_at"]
+
+    def validate(self, attrs):
+        organization = attrs.get(
+            "organization",
+            getattr(self.instance, "organization", None),
+        )
+        user = attrs.get("user", getattr(self.instance, "user", None))
+        role = attrs.get("role", getattr(self.instance, "role", None))
+        request = self.context.get("request")
+
+        if self.instance and organization != self.instance.organization:
+            raise serializers.ValidationError({
+                "organization": "A membership cannot be moved to another organization."
+            })
+        if user and not user.is_active:
+            raise serializers.ValidationError({"user": "Inactive users cannot be added to an organization."})
+        if user and organization and OrganizationMembership.objects.filter(
+            organization=organization,
+            user=user,
+        ).exclude(pk=getattr(self.instance, "pk", None)).exists():
+            raise serializers.ValidationError({
+                "user": "This user is already a member of the organization."
+            })
+        if role == OrganizationMembership.Role.OWNER and not getattr(
+            getattr(request, "user", None),
+            "is_superuser",
+            False,
+        ):
+            raise serializers.ValidationError({
+                "role": "Only a superuser can assign the organization owner role."
+            })
+        if (
+            self.instance
+            and user
+            and request
+            and user.pk == request.user.pk
+            and attrs.get("is_active") is False
+        ):
+            raise serializers.ValidationError({
+                "is_active": "You cannot deactivate your own organization membership."
+            })
+        return attrs

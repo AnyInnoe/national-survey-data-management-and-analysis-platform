@@ -1,12 +1,60 @@
 from django.contrib import admin
 
-from .models import CleaningAction, Household, Interview, InterviewResponse, Respondent
+from .models import (
+    CleaningAction,
+    FieldAssignment,
+    FieldTeam,
+    GeographyArea,
+    Household,
+    Interview,
+    InterviewResponse,
+    Respondent,
+    SamplingUnit,
+)
+
+
+@admin.register(FieldTeam)
+class FieldTeamAdmin(admin.ModelAdmin):
+    list_display = ("name", "survey", "supervisor", "created_at")
+    list_filter = ("survey",)
+    search_fields = ("name", "supervisor__username")
+
+
+@admin.register(FieldAssignment)
+class FieldAssignmentAdmin(admin.ModelAdmin):
+    list_display = ("user", "survey", "geography_area", "team", "is_active", "assigned_by")
+    list_filter = ("survey", "team", "is_active")
+    search_fields = ("user__username", "geography_area__name", "team__name")
+
+
+@admin.register(GeographyArea)
+class GeographyAreaAdmin(admin.ModelAdmin):
+    list_display = ("name", "code", "survey", "level", "parent")
+    list_filter = ("survey", "level")
+    search_fields = ("name", "code", "parent__name")
+
+
+@admin.register(SamplingUnit)
+class SamplingUnitAdmin(admin.ModelAdmin):
+    list_display = (
+        "code",
+        "survey",
+        "region",
+        "district",
+        "parish",
+        "village_ea",
+        "geography_area",
+        "target_households",
+        "status",
+    )
+    list_filter = ("survey", "region", "status")
+    search_fields = ("code", "district", "parish", "village_ea")
 
 
 @admin.register(Household)
 class HouseholdAdmin(admin.ModelAdmin):
-    list_display = ("household_id", "survey", "district", "parish", "village_ea", "region", "created_at")
-    list_filter = ("survey", "region", "district")
+    list_display = ("household_id", "survey", "sampling_unit", "district", "parish", "village_ea", "region", "created_at")
+    list_filter = ("survey", "sampling_unit", "region", "district")
     search_fields = ("household_id", "district", "parish", "village_ea")
 
 

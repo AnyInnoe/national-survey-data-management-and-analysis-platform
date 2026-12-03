@@ -1,4 +1,4 @@
-from django.db.models import Count
+from django.db.models import Count, Exists, OuterRef, Q
 from rest_framework import status, viewsets
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -7,6 +7,7 @@ from data_collection.models import InterviewResponse
 
 from data_collection.models import Household, Interview, Respondent
 from surveys.models import Survey
+from accounts.access import accessible_surveys
 
 from .models import GeneratedReport
 from .serializers import GeneratedReportSerializer
@@ -18,7 +19,23 @@ class GeneratedReportViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = GeneratedReport.objects.select_related("survey", "generated_by")
 
     def get_queryset(self):
-        queryset = super().get_queryset()
+        allowed_surveys = accessible_surveys(self.request.user)
+        scope_through = GeneratedReport.survey_scope.through
+        inaccessible_scope = scope_through.objects.filter(
+            generatedreport_id=OuterRef("pk")
+        ).exclude(survey_id__in=allowed_surveys.values("pk"))
+        queryset = super().get_queryset().filter(
+            Q(survey__in=allowed_surveys)
+            | Q(
+                survey__isnull=True,
+                generated_by=self.request.user,
+                survey_scope__isnull=False,
+            )
+        ).annotate(
+            _has_inaccessible_scope=Exists(inaccessible_scope)
+        ).filter(
+            _has_inaccessible_scope=False
+        ).distinct()
         survey_id = self.request.query_params.get("survey")
         report_type = self.request.query_params.get("type")
         if survey_id and survey_id != "all":
@@ -41,13 +58,20 @@ class GenerateReportView(APIView):
         survey = None
         if survey_id and str(survey_id).lower() != "all":
             try:
-                survey = Survey.objects.get(pk=survey_id)
+                survey = accessible_surveys(request.user).get(pk=survey_id)
             except (Survey.DoesNotExist, ValueError, TypeError):
                 return Response({"survey": "Select a valid survey."}, status=status.HTTP_400_BAD_REQUEST)
 
-        households = Household.objects.annotate(member_count=Count("respondents", distinct=True))
-        respondents = Respondent.objects.select_related("household")
-        interviews = Interview.objects.select_related("survey", "household")
+        allowed_surveys = accessible_surveys(request.user)
+        households = Household.objects.filter(survey__in=allowed_surveys).annotate(
+            member_count=Count("respondents", distinct=True)
+        )
+        respondents = Respondent.objects.select_related("household").filter(
+            household__survey__in=allowed_surveys
+        )
+        interviews = Interview.objects.select_related("survey", "household").filter(
+            survey__in=allowed_surveys
+        )
         if survey:
             households = households.filter(survey=survey)
             respondents = respondents.filter(household__survey=survey)
@@ -120,7 +144,7 @@ class GenerateReportView(APIView):
                     "share_pct": share(count, dimension_total),
                 } for label, count in sorted(value_counts.items(), key=lambda pair: (-pair[1], pair[0])))
         elif report_type == GeneratedReport.ReportType.RESPONSES:
-            data = questionnaire_response_rows(survey)
+            data = questionnaire_response_rows(survey, allowed_surveys)
             summary["questions_with_answers"] = len({row["question_id"] for row in data})
             answer_query = InterviewResponse.objects.exclude(answer__isnull=True).exclude(answer="").exclude(answer=[])
             if survey:
@@ -151,6 +175,7 @@ class GenerateReportView(APIView):
             row_count=len(data),
             generated_by=request.user,
         )
+        report.survey_scope.set([survey] if survey else allowed_surveys)
         return Response(GeneratedReportSerializer(report).data, status=status.HTTP_201_CREATED)
 
 
@@ -162,7 +187,7 @@ class QuestionnaireResponseAnalysisView(APIView):
         if not survey_id:
             return Response({"survey": "Select a survey."}, status=status.HTTP_400_BAD_REQUEST)
         try:
-            survey = Survey.objects.get(pk=survey_id)
+            survey = accessible_surveys(request.user).get(pk=survey_id)
         except (Survey.DoesNotExist, ValueError, TypeError):
             return Response({"survey": "Select a valid survey."}, status=status.HTTP_400_BAD_REQUEST)
         rows = questionnaire_response_rows(survey)
@@ -182,10 +207,12 @@ class QuestionnaireResponseAnalysisView(APIView):
         return Response(list(results.values()))
 
 
-def questionnaire_response_rows(survey):
+def questionnaire_response_rows(survey, survey_queryset=None):
     responses = InterviewResponse.objects.select_related(
         "interview", "question", "question__section"
     ).prefetch_related("question__options")
+    if survey_queryset is not None:
+        responses = responses.filter(interview__survey__in=survey_queryset)
     if survey:
         responses = responses.filter(interview__survey=survey)
     grouped = {}

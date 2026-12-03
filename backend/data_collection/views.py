@@ -1,8 +1,9 @@
 import math
+from decimal import Decimal
 from datetime import date
 
 from django.db import transaction
-from django.db.models import Count, DateTimeField
+from django.db.models import Count, DateTimeField, Q
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
@@ -12,9 +13,47 @@ from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet
 
 from surveys.models import Questionnaire, Question, Survey
+from accounts.access import (
+    accessible_surveys,
+    assigned_field_area_ids,
+    field_officer_survey_ids,
+)
+from accounts.permissions import DataCollectionPermission, SurveyScopedPermission
 
-from .models import CleaningAction, Household, Interview, InterviewResponse, Respondent
-from .serializers import HouseholdSerializer, InterviewSerializer, RespondentSerializer
+from .models import (
+    CleaningAction,
+    FieldAssignment,
+    FieldTeam,
+    GeographyArea,
+    Household,
+    Interview,
+    InterviewResponse,
+    Respondent,
+    SamplingUnit,
+)
+from .serializers import (
+    FieldAssignmentSerializer,
+    FieldTeamSerializer,
+    GeographyAreaSerializer,
+    HouseholdSerializer,
+    InterviewSerializer,
+    RespondentSerializer,
+    SamplingUnitSerializer,
+)
+
+
+def _scope_to_field_assignments(queryset, user, survey_lookup, area_lookup):
+    field_survey_ids = field_officer_survey_ids(user)
+    unrestricted_surveys = accessible_surveys(user).exclude(pk__in=field_survey_ids)
+    return queryset.filter(
+        Q(**{f"{survey_lookup}__in": unrestricted_surveys})
+        | Q(
+            **{
+                f"{survey_lookup}__in": field_survey_ids,
+                f"{area_lookup}__in": assigned_field_area_ids(user),
+            }
+        )
+    ).distinct()
 
 
 class ValidationIssuesView(APIView):
@@ -22,6 +61,7 @@ class ValidationIssuesView(APIView):
 
     def get(self, request):
         issues = []
+        surveys = accessible_surveys(request.user)
 
         def add_issue(record_id, field, issue, severity, module, source_type, source_pk, rule, category):
             issues.append({
@@ -37,7 +77,7 @@ class ValidationIssuesView(APIView):
                 "category": category,
             })
 
-        for household in Household.objects.all():
+        for household in Household.objects.filter(survey__in=surveys):
             for field, label in (
                 ("district", "District"),
                 ("parish", "Parish"),
@@ -47,7 +87,9 @@ class ValidationIssuesView(APIView):
                 if not getattr(household, field).strip():
                     add_issue(household.household_id, label, f"{label} is missing.", "Critical", "Households", "household", household.pk, f"{field}_missing", "Missing Data")
 
-        respondents = Respondent.objects.select_related("household")
+        respondents = Respondent.objects.select_related("household").filter(
+            household__survey__in=surveys
+        )
         for respondent in respondents:
             if respondent.age is None:
                 add_issue(respondent.person_id, "Age", "Age has not been recorded.", "Info", "Respondents", "respondent", respondent.pk, "age_missing", "Missing Data")
@@ -76,7 +118,9 @@ class ValidationIssuesView(APIView):
                 )
 
         now = timezone.now()
-        for interview in Interview.objects.select_related("household", "survey"):
+        for interview in Interview.objects.select_related("household", "survey").filter(
+            survey__in=surveys
+        ):
             if interview.household.survey_id != interview.survey_id:
                 add_issue(interview.household.household_id, "Survey", "Household belongs to a different survey.", "Critical", "Data Collection", "interview", interview.pk, "survey_mismatch", "Inconsistent")
             if interview.started_at and interview.started_at > now:
@@ -86,7 +130,7 @@ class ValidationIssuesView(APIView):
             if interview.completed_at and interview.started_at and interview.completed_at < interview.started_at:
                 add_issue(interview.household.household_id, "Completed At", "Completion date is before the start date.", "Critical", "Data Collection", "interview", interview.pk, "date_order", "Inconsistent")
 
-        for survey in Survey.objects.all():
+        for survey in surveys:
             if survey.start_date and survey.end_date and survey.end_date < survey.start_date:
                 add_issue(survey.name, "End Date", "Survey end date is before its start date.", "Warning", "Surveys", "survey", survey.pk, "date_order", "Inconsistent")
 
@@ -97,7 +141,10 @@ class ValidationIssuesView(APIView):
         }
         record_total = max(
             1,
-            Survey.objects.count() + Household.objects.count() + Respondent.objects.count() + Interview.objects.count(),
+            surveys.count()
+            + Household.objects.filter(survey__in=surveys).count()
+            + respondents.count()
+            + Interview.objects.filter(survey__in=surveys).count(),
         )
         weighted_issues = counts["critical"] * 10 + counts["warning"] * 5 + counts["info"]
         quality_score = max(0, 100 - round(weighted_issues / record_total * 100))
@@ -120,7 +167,9 @@ class DataCleaningView(APIView):
         current_by_key = {issue["key"]: issue for issue in current_issues}
         actions = {
             action.issue_key: action
-            for action in CleaningAction.objects.all()
+            for action in CleaningAction.objects.filter(
+                issue_key__in=current_by_key
+            )
         }
 
         results = []
@@ -261,12 +310,107 @@ class DataCleaningCorrectionView(APIView):
         return Response({"detail": "Correction saved. Run review again to confirm the result."})
 
 
-class HouseholdViewSet(ModelViewSet):
-    serializer_class = HouseholdSerializer
-    permission_classes = [IsAuthenticated]
+class FieldTeamViewSet(ModelViewSet):
+    serializer_class = FieldTeamSerializer
+    permission_classes = [SurveyScopedPermission]
 
     def get_queryset(self):
-        queryset = Household.objects.select_related("survey").annotate(
+        queryset = FieldTeam.objects.select_related(
+            "survey",
+            "supervisor",
+        ).filter(
+            survey__in=accessible_surveys(self.request.user)
+        ).annotate(
+            assignment_count=Count(
+                "assignments",
+                filter=Q(assignments__is_active=True),
+                distinct=True,
+            )
+        )
+        survey_id = self.request.query_params.get("survey")
+        if survey_id:
+            queryset = queryset.filter(survey_id=survey_id)
+        return queryset
+
+
+class FieldAssignmentViewSet(ModelViewSet):
+    serializer_class = FieldAssignmentSerializer
+    permission_classes = [SurveyScopedPermission]
+
+    def get_queryset(self):
+        queryset = FieldAssignment.objects.select_related(
+            "survey",
+            "user",
+            "geography_area",
+            "team",
+            "assigned_by",
+        ).filter(
+            survey__in=accessible_surveys(self.request.user)
+        )
+        survey_id = self.request.query_params.get("survey")
+        if survey_id:
+            queryset = queryset.filter(survey_id=survey_id)
+        return queryset
+
+    def perform_create(self, serializer):
+        serializer.save(assigned_by=self.request.user)
+
+
+class GeographyAreaViewSet(ModelViewSet):
+    serializer_class = GeographyAreaSerializer
+    permission_classes = [SurveyScopedPermission]
+
+    def get_queryset(self):
+        queryset = GeographyArea.objects.select_related(
+            "survey",
+            "parent",
+        ).filter(
+            survey__in=accessible_surveys(self.request.user)
+        )
+        survey_id = self.request.query_params.get("survey")
+        level = self.request.query_params.get("level")
+        if survey_id:
+            queryset = queryset.filter(survey_id=survey_id)
+        if level:
+            queryset = queryset.filter(level=level)
+        return queryset
+
+
+class SamplingUnitViewSet(ModelViewSet):
+    serializer_class = SamplingUnitSerializer
+    permission_classes = [SurveyScopedPermission]
+
+    def get_queryset(self):
+        queryset = SamplingUnit.objects.select_related(
+            "survey",
+            "geography_area",
+        ).filter(
+            survey__in=accessible_surveys(self.request.user)
+        ).annotate(
+            household_count=Count("households", distinct=True)
+        )
+        survey_id = self.request.query_params.get("survey")
+        if survey_id:
+            queryset = queryset.filter(survey_id=survey_id)
+        return queryset
+
+
+class HouseholdViewSet(ModelViewSet):
+    serializer_class = HouseholdSerializer
+    permission_classes = [DataCollectionPermission]
+
+    def get_queryset(self):
+        queryset = Household.objects.select_related(
+            "survey",
+            "sampling_unit",
+            "sampling_unit__geography_area",
+        )
+        queryset = _scope_to_field_assignments(
+            queryset,
+            self.request.user,
+            "survey",
+            "sampling_unit__geography_area_id",
+        ).annotate(
             member_count=Count("respondents", distinct=True)
         )
         survey_id = self.request.query_params.get("survey")
@@ -277,10 +421,21 @@ class HouseholdViewSet(ModelViewSet):
 
 class RespondentViewSet(ModelViewSet):
     serializer_class = RespondentSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [DataCollectionPermission]
 
     def get_queryset(self):
-        queryset = Respondent.objects.select_related("household", "household__survey")
+        queryset = Respondent.objects.select_related(
+            "household",
+            "household__survey",
+            "household__sampling_unit",
+            "household__sampling_unit__geography_area",
+        )
+        queryset = _scope_to_field_assignments(
+            queryset,
+            self.request.user,
+            "household__survey",
+            "household__sampling_unit__geography_area_id",
+        )
         survey_id = self.request.query_params.get("survey")
         household_id = self.request.query_params.get("household")
         if survey_id:
@@ -292,10 +447,22 @@ class RespondentViewSet(ModelViewSet):
 
 class InterviewViewSet(ModelViewSet):
     serializer_class = InterviewSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [DataCollectionPermission]
 
     def get_queryset(self):
-        queryset = Interview.objects.select_related("survey", "household", "questionnaire")
+        queryset = Interview.objects.select_related(
+            "survey",
+            "household",
+            "household__sampling_unit",
+            "household__sampling_unit__geography_area",
+            "questionnaire",
+        )
+        queryset = _scope_to_field_assignments(
+            queryset,
+            self.request.user,
+            "survey",
+            "household__sampling_unit__geography_area_id",
+        )
         survey_id = self.request.query_params.get("survey")
         if survey_id:
             queryset = queryset.filter(survey_id=survey_id)
@@ -358,16 +525,30 @@ class InterviewViewSet(ModelViewSet):
             for response in interview.responses.filter(question__in=questions)
         }
         current_answers.update(normalized_answers)
+        visible_questions = self._visible_questions(questions, current_answers)
+        visible_question_ids = {question.pk for question in visible_questions}
+        hidden_submissions = [
+            question_id
+            for question_id, answer in normalized_answers.items()
+            if question_id not in visible_question_ids and not self._is_empty(answer)
+        ]
+        if hidden_submissions:
+            return Response({
+                "detail": "An answer was supplied for a question that is not currently applicable."
+            }, status=400)
         if complete:
             missing = [
                 question.label
-                for question in questions
+                for question in visible_questions
                 if question.required and self._is_empty(current_answers.get(question.id))
             ]
             if missing:
                 return Response({"detail": "Complete the required questions: " + "; ".join(missing)}, status=400)
 
         with transaction.atomic():
+            interview.responses.filter(question__in=questions).exclude(
+                question_id__in=visible_question_ids
+            ).delete()
             for question_id, answer in normalized_answers.items():
                 InterviewResponse.objects.update_or_create(
                     interview=interview,
@@ -389,6 +570,53 @@ class InterviewViewSet(ModelViewSet):
         return value is None or value == "" or value == []
 
     @classmethod
+    def _visible_questions(cls, questions, answers):
+        questions_by_key = {
+            str(question.question_key): question
+            for question in questions
+        }
+        visible_questions = []
+        visible_ids = set()
+        for question in questions:
+            source_key = question.display_source_key
+            if source_key is None:
+                visible_questions.append(question)
+                visible_ids.add(question.pk)
+                continue
+            source = questions_by_key.get(str(source_key))
+            if (
+                source is not None
+                and source.pk in visible_ids
+                and cls._matches_display_condition(
+                    question.display_operator,
+                    question.display_value,
+                    answers.get(source.pk),
+                )
+            ):
+                visible_questions.append(question)
+                visible_ids.add(question.pk)
+        return visible_questions
+
+    @classmethod
+    def _matches_display_condition(cls, operator, expected, answer):
+        if operator == Question.DisplayOperator.IS_EMPTY:
+            return cls._is_empty(answer)
+        if operator == Question.DisplayOperator.IS_NOT_EMPTY:
+            return not cls._is_empty(answer)
+        if cls._is_empty(answer):
+            return False
+        if operator == Question.DisplayOperator.EQUALS:
+            return answer == expected
+        if operator == Question.DisplayOperator.NOT_EQUALS:
+            return answer != expected
+        if operator == Question.DisplayOperator.CONTAINS:
+            if isinstance(answer, str) and isinstance(expected, str):
+                return expected in answer
+            if isinstance(answer, list):
+                return expected in answer
+        return False
+
+    @classmethod
     def _answer_error(cls, question, answer):
         if cls._is_empty(answer):
             return None
@@ -398,9 +626,18 @@ class InterviewViewSet(ModelViewSet):
                 return "Enter text for this question."
             if len(answer) > 10000:
                 return "Text answers must be 10,000 characters or fewer."
+            if question.min_length is not None and len(answer) < question.min_length:
+                return f"Enter at least {question.min_length} characters."
+            if question.max_length is not None and len(answer) > question.max_length:
+                return f"Enter no more than {question.max_length} characters."
         elif question_type == Question.QuestionType.NUMBER:
             if isinstance(answer, bool) or not isinstance(answer, (int, float)) or not math.isfinite(answer):
                 return "Enter a valid number."
+            number = Decimal(str(answer))
+            if question.min_value is not None and number < question.min_value:
+                return f"Enter a number greater than or equal to {question.min_value}."
+            if question.max_value is not None and number > question.max_value:
+                return f"Enter a number less than or equal to {question.max_value}."
         elif question_type in (Question.QuestionType.SINGLE_CHOICE, Question.QuestionType.DROPDOWN):
             valid_values = set(question.options.values_list("value", flat=True))
             if not isinstance(answer, str) or answer not in valid_values:
@@ -409,6 +646,12 @@ class InterviewViewSet(ModelViewSet):
             valid_values = set(question.options.values_list("value", flat=True))
             if not isinstance(answer, list) or any(not isinstance(value, str) or value not in valid_values for value in answer):
                 return "Choose only from the listed options."
+            if len(answer) != len(set(answer)):
+                return "Each option can only be selected once."
+            if question.min_selections is not None and len(answer) < question.min_selections:
+                return f"Choose at least {question.min_selections} options."
+            if question.max_selections is not None and len(answer) > question.max_selections:
+                return f"Choose no more than {question.max_selections} options."
         elif question_type == Question.QuestionType.DATE:
             if not isinstance(answer, str):
                 return "Enter a valid date."
@@ -443,9 +686,19 @@ class InterviewViewSet(ModelViewSet):
                         "questions": [
                             {
                                 "id": question.id,
+                                "question_key": question.question_key,
                                 "label": question.label,
                                 "question_type": question.question_type,
                                 "required": question.required,
+                                "min_value": question.min_value,
+                                "max_value": question.max_value,
+                                "min_length": question.min_length,
+                                "max_length": question.max_length,
+                                "min_selections": question.min_selections,
+                                "max_selections": question.max_selections,
+                                "display_source_key": question.display_source_key,
+                                "display_operator": question.display_operator,
+                                "display_value": question.display_value,
                                 "options": [
                                     {"label": option.label, "value": option.value}
                                     for option in question.options.all()

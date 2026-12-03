@@ -1,12 +1,24 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  createOfflineEncryptionContext,
+  deleteOfflineDraft,
+  hasOfflineDraft,
+  loadOfflineDraft,
+  listOfflineDraftsForUser,
+  saveOfflineDraft,
+} from './offlineDrafts'
 import './App.css'
 
-const API_BASE_URL = 'http://localhost:8000/api'
+const API_BASE_URL = `${window.location.protocol}//${window.location.hostname}:8000/api`
+const LAST_USERNAME_STORAGE_KEY = 'nsdmap-last-username'
 
 const navigation = [
   'Dashboard',
   'Surveys',
   'Questionnaires',
+  'Geography',
+  'Sampling Frame',
+  'Field Operations',
   'Data Collection',
   'Households',
   'Respondents',
@@ -286,6 +298,7 @@ function Dashboard() {
 function SurveyManagement() {
   const [search, setSearch] = useState('')
   const [surveys, setSurveys] = useState([])
+  const [organizations, setOrganizations] = useState([])
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -295,6 +308,7 @@ function SurveyManagement() {
   const [selectedDetails, setSelectedDetails] = useState(null)
   const [form, setForm] = useState({
     name: '',
+    organization: '',
     survey_type: 'household',
     description: '',
     start_date: '',
@@ -318,17 +332,28 @@ function SurveyManagement() {
   }
 
   async function loadSurveys() {
-    setLoading(true)
-    setError('')
     try {
-      const response = await fetch(`${API_BASE_URL}/surveys/`, {
-        credentials: 'include',
-        headers: { Accept: 'application/json' },
-      })
-      const data = await response.json()
-      if (!response.ok) {
-        throw new Error(data.detail || `Could not load surveys (HTTP ${response.status}).`)
+      const [surveyResponse, organizationResponse] = await Promise.all([
+        fetch(`${API_BASE_URL}/surveys/`, {
+          credentials: 'include',
+          headers: { Accept: 'application/json' },
+        }),
+        fetch(`${API_BASE_URL}/organizations/`, {
+          credentials: 'include',
+          headers: { Accept: 'application/json' },
+        }),
+      ])
+      const [data, organizationData] = await Promise.all([
+        surveyResponse.json(),
+        organizationResponse.json(),
+      ])
+      if (!surveyResponse.ok) {
+        throw new Error(data.detail || `Could not load surveys (HTTP ${surveyResponse.status}).`)
       }
+      if (!organizationResponse.ok) {
+        throw new Error(organizationData.detail || `Could not load organizations (HTTP ${organizationResponse.status}).`)
+      }
+      setOrganizations(organizationData)
       setSurveys(data.map((survey) => ({
         ...survey,
         typeLabel: formatLabel(survey.survey_type),
@@ -354,7 +379,16 @@ function SurveyManagement() {
 
   function openNewSurveyForm() {
     setEditingId(null)
-    setForm({ name: '', survey_type: 'household', description: '', start_date: '', end_date: '', status: 'draft' })
+    const defaultOrganization = organizations.find((organization) => organization.can_create_surveys)
+    setForm({
+      name: '',
+      organization: String(defaultOrganization?.id || ''),
+      survey_type: 'household',
+      description: '',
+      start_date: '',
+      end_date: '',
+      status: 'draft',
+    })
     setShowForm(true)
     setMessage('')
   }
@@ -363,6 +397,7 @@ function SurveyManagement() {
     setEditingId(survey.id)
     setForm({
       name: survey.name,
+      organization: String(survey.organization),
       survey_type: survey.survey_type,
       description: survey.description || '',
       start_date: survey.start_date || '',
@@ -379,6 +414,7 @@ function SurveyManagement() {
     setError('')
     setMessage('')
     const method = editingId ? 'PATCH' : 'POST'
+    const { organization, ...surveyFields } = form
 
     try {
       const response = await fetch(
@@ -392,7 +428,8 @@ function SurveyManagement() {
             'X-CSRFToken': getCsrfToken(),
           },
           body: JSON.stringify({
-            ...form,
+            ...surveyFields,
+            ...(!editingId && organization ? { organization } : {}),
             start_date: form.start_date || null,
             end_date: form.end_date || null,
           }),
@@ -405,6 +442,7 @@ function SurveyManagement() {
       setShowForm(false)
       setEditingId(null)
       setMessage(method === 'POST' ? 'Survey created successfully.' : 'Survey updated successfully.')
+      setLoading(true)
       await loadSurveys()
     } catch (requestError) {
       setError(`${requestError.message} Sign in to Django at http://localhost:8000/admin/ and try again.`)
@@ -429,6 +467,7 @@ function SurveyManagement() {
       }
       setMessage('Survey deleted successfully.')
       setSelectedDetails(null)
+      setLoading(true)
       await loadSurveys()
     } catch (requestError) {
       setError(`${requestError.message} Sign in to Django at http://localhost:8000/admin/ and try again.`)
@@ -451,9 +490,11 @@ function SurveyManagement() {
           value={search}
           onChange={(event) => setSearch(event.target.value)}
         />
-        <button className="primary-button" type="button" onClick={openNewSurveyForm}>
-          + New Survey
-        </button>
+        {organizations.some((organization) => organization.can_create_surveys) && (
+          <button className="primary-button" type="button" onClick={openNewSurveyForm}>
+            + New Survey
+          </button>
+        )}
       </div>
 
       {error && <p role="alert" style={{ margin: '0 0 12px', color: '#a33b36', fontSize: '12px' }}>{error}</p>}
@@ -465,6 +506,16 @@ function SurveyManagement() {
             Survey name
             <input name="name" required maxLength="200" value={form.name} onChange={updateForm} />
           </label>
+          {!editingId && organizations.filter((organization) => organization.can_create_surveys).length > 1 && (
+            <label style={{ display: 'grid', gap: '6px', color: '#526169', fontSize: '12px' }}>
+              Organization
+              <select name="organization" required value={form.organization} onChange={updateForm}>
+                {organizations.filter((organization) => organization.can_create_surveys).map((organization) => (
+                  <option key={organization.id} value={organization.id}>{organization.name}</option>
+                ))}
+              </select>
+            </label>
+          )}
           <label style={{ display: 'grid', gap: '6px', color: '#526169', fontSize: '12px' }}>
             Type
             <select name="survey_type" value={form.survey_type} onChange={updateForm}>
@@ -504,13 +555,14 @@ function SurveyManagement() {
       <div className="table-scroll">
         <table>
           <thead>
-            <tr><th>Survey Name</th><th>Type</th><th>Start Date</th><th>End Date</th><th>Status</th><th>Actions</th></tr>
+            <tr><th>Survey Code</th><th>Survey Name</th><th>Type</th><th>Start Date</th><th>End Date</th><th>Status</th><th>Actions</th></tr>
           </thead>
           <tbody>
             {loading ? (
-              <tr><td colSpan="6" className="empty-state">Loading surveys...</td></tr>
+              <tr><td colSpan="7" className="empty-state">Loading surveys...</td></tr>
             ) : visibleSurveys.map((survey) => (
               <tr key={survey.id}>
+                <td><code>{survey.code}</code></td>
                 <td>{survey.name}</td>
                 <td>{survey.typeLabel}</td>
                 <td>{survey.startDateLabel}</td>
@@ -524,7 +576,7 @@ function SurveyManagement() {
               </tr>
             ))}
             {!loading && visibleSurveys.length === 0 && (
-              <tr><td colSpan="6" className="empty-state">{search ? 'No matching surveys found.' : 'No surveys yet. Create the first one.'}</td></tr>
+              <tr><td colSpan="7" className="empty-state">{search ? 'No matching surveys found.' : 'No surveys yet. Create the first one.'}</td></tr>
             )}
           </tbody>
         </table>
@@ -541,6 +593,9 @@ function SurveyManagement() {
             <h3 style={{ margin: 0 }}>{selectedDetails.name}</h3>
             <button className="secondary-button" type="button" onClick={() => setSelectedDetails(null)}>Close</button>
           </div>
+          <p style={{ marginTop: '10px', color: '#526169', fontSize: '12px' }}>
+            Survey code: <code>{selectedDetails.code}</code>
+          </p>
           <p style={{ marginTop: '10px', color: '#526169', fontSize: '12px' }}>
             {selectedDetails.description || 'No description provided.'}
           </p>
@@ -562,8 +617,25 @@ function makeSection(title, questions = [], description = '') {
   return { clientKey: `section-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, title, description, questions }
 }
 
+function makeQuestionKey() {
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (character) => {
+    const random = Math.floor(Math.random() * 16)
+    return (character === 'x' ? random : (random & 0x3) | 0x8).toString(16)
+  })
+}
+
 function starterQuestionnaireSections() {
-  return [makeSection('Household Information', starterQuestionnaireQuestions.map((question) => ({ ...question, options: [...question.options] })))]
+  return [makeSection('Household Information', starterQuestionnaireQuestions.map((question) => ({
+    question_key: makeQuestionKey(),
+    min_value: '',
+    max_value: '',
+    min_length: '',
+    max_length: '',
+    min_selections: '',
+    max_selections: '',
+    ...question,
+    options: [...question.options],
+  })))]
 }
 
 function readLocalQuestionnaire(surveyName) {
@@ -596,14 +668,34 @@ const questionTypeFromApi = Object.fromEntries(
 function sectionsFromQuestionnaire(questionnaire, surveyName = '') {
   if (!questionnaire?.sections?.length) {
     const legacyQuestions = readLocalQuestionnaire(surveyName)
-    return [makeSection('Household Information', legacyQuestions.map((question) => ({ ...question, options: [...(question.options || [])] })))]
+    return [makeSection('Household Information', legacyQuestions.map((question) => ({
+      question_key: question.question_key || makeQuestionKey(),
+      min_value: '',
+      max_value: '',
+      min_length: '',
+      max_length: '',
+      min_selections: '',
+      max_selections: '',
+      ...question,
+      options: [...(question.options || [])],
+    })))]
   }
   return questionnaire.sections.map((section) => makeSection(
     section.title,
     (section.questions || []).map((question) => ({
+      question_key: question.question_key,
       label: question.label,
       type: questionTypeFromApi[question.question_type] || 'Text (Short)',
       required: question.required,
+      min_value: question.min_value ?? '',
+      max_value: question.max_value ?? '',
+      min_length: question.min_length ?? '',
+      max_length: question.max_length ?? '',
+      min_selections: question.min_selections ?? '',
+      max_selections: question.max_selections ?? '',
+      display_source_key: question.display_source_key || '',
+      display_operator: question.display_operator || '',
+      display_value: question.display_value == null ? '' : String(question.display_value),
       options: (question.options || []).map((option) => option.label),
     })),
     section.description || '',
@@ -629,7 +721,9 @@ async function apiRequest(url, { method = 'GET', body } = {}) {
   const data = response.status === 204 ? null : await response.json().catch(() => null)
 
   if (!response.ok) {
-    throw new Error(data?.detail || (data ? JSON.stringify(data) : `Request failed (HTTP ${response.status}).`))
+    const error = new Error(data?.detail || (data ? JSON.stringify(data) : `Request failed (HTTP ${response.status}).`))
+    error.status = response.status
+    throw error
   }
 
   return data
@@ -704,12 +798,40 @@ function QuestionnaireBuilder() {
   const existingQuestionnaire = questionnaires.find(
     (item) => String(item.survey) === String(selectedSurveyRecord?.id),
   )
+  const orderedQuestions = sections.flatMap((section) => section.questions)
+  const currentQuestionPosition = currentQuestion
+    ? orderedQuestions.findIndex((question) => question.question_key === currentQuestion.question_key)
+    : -1
+  const conditionSources = orderedQuestions.slice(0, currentQuestionPosition)
+  const selectedConditionSource = conditionSources.find(
+    (question) => question.question_key === currentQuestion?.display_source_key,
+  )
+
+  function setDisplaySource(questionKey) {
+    updateQuestion('display_source_key', questionKey)
+    updateQuestion('display_operator', questionKey ? 'equals' : '')
+    updateQuestion('display_value', '')
+  }
+
+  function setDisplayOperator(operator) {
+    updateQuestion('display_operator', operator)
+    if (['is_empty', 'is_not_empty', ''].includes(operator)) {
+      updateQuestion('display_value', '')
+    }
+  }
 
   function addQuestion(type) {
     const newQuestion = {
+      question_key: makeQuestionKey(),
       label: `New ${type} question`,
       type,
       required: false,
+      min_value: '',
+      max_value: '',
+      min_length: '',
+      max_length: '',
+      min_selections: '',
+      max_selections: '',
       options: type === 'Single Choice' || type === 'Multiple Choice' || type === 'Dropdown'
         ? ['Option 1', 'Option 2']
         : [],
@@ -728,6 +850,28 @@ function QuestionnaireBuilder() {
       ? { ...section, questions: section.questions.map((question, index) => index === selectedQuestion
         ? { ...question, [field]: value }
         : question) }
+      : section))
+    setSaveMessage('')
+    setSaveError('')
+  }
+
+  function changeQuestionType(type) {
+    setSections((current) => current.map((section, sectionIndex) => sectionIndex === selectedSection
+      ? {
+          ...section,
+          questions: section.questions.map((question, index) => index === selectedQuestion
+            ? {
+                ...question,
+                type,
+                min_value: '',
+                max_value: '',
+                min_length: '',
+                max_length: '',
+                min_selections: '',
+                max_selections: '',
+              }
+            : question),
+        }
       : section))
     setSaveMessage('')
     setSaveError('')
@@ -867,6 +1011,15 @@ function QuestionnaireBuilder() {
       setSaving(false)
       return
     }
+    if (allQuestions.some((question) => (
+      question.display_source_key
+      && !['is_empty', 'is_not_empty'].includes(question.display_operator)
+      && !String(question.display_value ?? '').trim()
+    ))) {
+      setSaveError('Each display condition needs a comparison value.')
+      setSaving(false)
+      return
+    }
 
     const payload = {
       survey: selectedSurveyRecord.id,
@@ -877,26 +1030,69 @@ function QuestionnaireBuilder() {
           title: section.title,
           description: section.description,
           order: sectionIndex,
-          questions: section.questions.map((question, questionIndex) => ({
-            label: question.label.trim(),
-            question_type: questionTypeToApi[question.type] || 'short_text',
-            required: question.required,
-            order: questionIndex,
-            options: (question.options || []).map((option, optionIndex) => {
-              const label = String(option).trim() || `Option ${optionIndex + 1}`
-              return { label, value: label, order: optionIndex }
-            }),
-          })),
+          questions: section.questions.map((question, questionIndex) => {
+            const sourceQuestion = allQuestions.find(
+              (candidate) => candidate.question_key === question.display_source_key,
+            )
+            const conditionValue = !question.display_operator
+              || ['is_empty', 'is_not_empty'].includes(question.display_operator)
+              || question.display_value === ''
+              ? null
+              : sourceQuestion?.type === 'Number'
+                ? Number(question.display_value)
+                : sourceQuestion?.type === 'Yes / No'
+                  ? question.display_value === 'true'
+                  : question.display_value
+            return {
+              question_key: question.question_key || makeQuestionKey(),
+              label: question.label.trim(),
+              question_type: questionTypeToApi[question.type] || 'short_text',
+              required: question.required,
+              order: questionIndex,
+              min_value: question.type === 'Number' && question.min_value !== ''
+                ? Number(question.min_value)
+                : null,
+              max_value: question.type === 'Number' && question.max_value !== ''
+                ? Number(question.max_value)
+                : null,
+              min_length: ['Text (Short)', 'Text (Long)'].includes(question.type)
+                && question.min_length !== ''
+                ? Number(question.min_length)
+                : null,
+              max_length: ['Text (Short)', 'Text (Long)'].includes(question.type)
+                && question.max_length !== ''
+                ? Number(question.max_length)
+                : null,
+              min_selections: question.type === 'Multiple Choice'
+                && question.min_selections !== ''
+                ? Number(question.min_selections)
+                : null,
+              max_selections: question.type === 'Multiple Choice'
+                && question.max_selections !== ''
+                ? Number(question.max_selections)
+                : null,
+              display_source_key: question.display_source_key || null,
+              display_operator: question.display_operator || '',
+              display_value: conditionValue,
+              options: (question.options || []).map((option, optionIndex) => {
+                const label = String(option).trim() || `Option ${optionIndex + 1}`
+                return { label, value: label, order: optionIndex }
+              }),
+            }
+          }),
         })),
     }
 
     try {
       localStorage.setItem(`nsdmap:questionnaire:${selectedSurvey}`, JSON.stringify(sections))
 
-      // Published versions stay immutable; saving edits creates a new version.
-      const updateExisting = existingQuestionnaire && existingQuestionnaire.status !== 'published'
-      const url = updateExisting
-        ? `${API_BASE_URL}/questionnaires/${existingQuestionnaire.id}/`
+      const createVersion = existingQuestionnaire
+        && existingQuestionnaire.status !== 'draft'
+      const updateExisting = existingQuestionnaire && !createVersion
+      const url = createVersion
+        ? `${API_BASE_URL}/questionnaires/${existingQuestionnaire.id}/create-version/`
+        : updateExisting
+          ? `${API_BASE_URL}/questionnaires/${existingQuestionnaire.id}/`
         : `${API_BASE_URL}/questionnaires/`
       const saved = await apiRequest(url, {
         method: updateExisting ? 'PATCH' : 'POST',
@@ -953,6 +1149,12 @@ function QuestionnaireBuilder() {
           ))}
         </select>
 
+        {selectedSurveyRecord && (
+          <span className="questionnaire-version">
+            Version {existingQuestionnaire?.version_number || 1}
+            {existingQuestionnaire ? ` · ${existingQuestionnaire.status}` : ' · unsaved'}
+          </span>
+        )}
         <button className="secondary-button" type="button" onClick={() => saveQuestionnaire('draft')} disabled={!selectedSurveyRecord || loadingSurveys || saving}>
           {saving ? 'Saving...' : 'Save Draft'}
         </button>
@@ -1012,7 +1214,7 @@ function QuestionnaireBuilder() {
                   Type
                   <select
                     value={currentQuestion.type}
-                    onChange={(event) => updateQuestion('type', event.target.value)}
+                    onChange={(event) => changeQuestionType(event.target.value)}
                   >
                     {questionTypes.map((type) => <option key={type}>{type}</option>)}
                   </select>
@@ -1026,6 +1228,143 @@ function QuestionnaireBuilder() {
                   />
                   Required
                 </label>
+
+                <div className="option-list">
+                  <span>Conditional display</span>
+                  <label>
+                    Show when
+                    <select
+                      value={currentQuestion.display_source_key || ''}
+                      onChange={(event) => setDisplaySource(event.target.value)}
+                    >
+                      <option value="">Always show</option>
+                      {conditionSources.map((question, index) => (
+                        <option key={question.question_key} value={question.question_key}>
+                          Q{index + 1}. {question.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {selectedConditionSource && (
+                    <>
+                      <label>
+                        Condition
+                        <select
+                          value={currentQuestion.display_operator}
+                          onChange={(event) => setDisplayOperator(event.target.value)}
+                        >
+                          <option value="equals">Equals</option>
+                          <option value="not_equals">Does not equal</option>
+                          {['Text (Short)', 'Text (Long)', 'Multiple Choice'].includes(selectedConditionSource.type) && (
+                            <option value="contains">Contains</option>
+                          )}
+                          <option value="is_empty">Is unanswered</option>
+                          <option value="is_not_empty">Has an answer</option>
+                        </select>
+                      </label>
+                      {!['is_empty', 'is_not_empty'].includes(currentQuestion.display_operator) && (
+                        <label>
+                          Comparison value
+                          {['Single Choice', 'Dropdown', 'Multiple Choice'].includes(selectedConditionSource.type) ? (
+                            <select
+                              value={currentQuestion.display_value}
+                              onChange={(event) => updateQuestion('display_value', event.target.value)}
+                            >
+                              <option value="">Select a value</option>
+                              {selectedConditionSource.options.map((option) => (
+                                <option key={option} value={option}>{option}</option>
+                              ))}
+                            </select>
+                          ) : selectedConditionSource.type === 'Yes / No' ? (
+                            <select
+                              value={currentQuestion.display_value}
+                              onChange={(event) => updateQuestion('display_value', event.target.value)}
+                            >
+                              <option value="">Select an answer</option>
+                              <option value="true">Yes</option>
+                              <option value="false">No</option>
+                            </select>
+                          ) : (
+                            <input
+                              type={selectedConditionSource.type === 'Number' ? 'number' : 'text'}
+                              value={currentQuestion.display_value}
+                              onChange={(event) => updateQuestion('display_value', event.target.value)}
+                            />
+                          )}
+                        </label>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                {currentQuestion.type === 'Number' && (
+                  <>
+                    <label>
+                      Minimum value
+                      <input
+                        type="number"
+                        step="any"
+                        value={currentQuestion.min_value}
+                        onChange={(event) => updateQuestion('min_value', event.target.value)}
+                      />
+                    </label>
+                    <label>
+                      Maximum value
+                      <input
+                        type="number"
+                        step="any"
+                        value={currentQuestion.max_value}
+                        onChange={(event) => updateQuestion('max_value', event.target.value)}
+                      />
+                    </label>
+                  </>
+                )}
+                {['Text (Short)', 'Text (Long)'].includes(currentQuestion.type) && (
+                  <>
+                    <label>
+                      Minimum characters
+                      <input
+                        type="number"
+                        min="0"
+                        value={currentQuestion.min_length}
+                        onChange={(event) => updateQuestion('min_length', event.target.value)}
+                      />
+                    </label>
+                    <label>
+                      Maximum characters
+                      <input
+                        type="number"
+                        min="0"
+                        max="10000"
+                        value={currentQuestion.max_length}
+                        onChange={(event) => updateQuestion('max_length', event.target.value)}
+                      />
+                    </label>
+                  </>
+                )}
+                {currentQuestion.type === 'Multiple Choice' && (
+                  <>
+                    <label>
+                      Minimum selections
+                      <input
+                        type="number"
+                        min="0"
+                        value={currentQuestion.min_selections}
+                        onChange={(event) => updateQuestion('min_selections', event.target.value)}
+                      />
+                    </label>
+                    <label>
+                      Maximum selections
+                      <input
+                        type="number"
+                        min="0"
+                        max={currentQuestion.options.length}
+                        value={currentQuestion.max_selections}
+                        onChange={(event) => updateQuestion('max_selections', event.target.value)}
+                      />
+                    </label>
+                  </>
+                )}
 
                 {currentQuestion.options.length > 0 && (
                   <div className="option-list">
@@ -1118,11 +1457,12 @@ function QuestionnaireBuilder() {
     </section>
   )
 }
-function DataCollection() {
+function DataCollection({ userId }) {
   const [surveys, setSurveys] = useState([])
   const [questionnaires, setQuestionnaires] = useState([])
   const [selectedSurveyId, setSelectedSurveyId] = useState('')
   const [interviews, setInterviews] = useState([])
+  const [savedOfflineDrafts, setSavedOfflineDrafts] = useState([])
   const [loadingSurveys, setLoadingSurveys] = useState(true)
   const [loadingInterviews, setLoadingInterviews] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -1154,6 +1494,16 @@ function DataCollection() {
     loadSurveys()
     return () => { cancelled = true }
   }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    listOfflineDraftsForUser(userId).then((drafts) => {
+      if (!cancelled) setSavedOfflineDrafts(drafts)
+    }).catch((storageError) => {
+      if (!cancelled) setError(storageError.message)
+    })
+    return () => { cancelled = true }
+  }, [reloadKey, userId])
 
   useEffect(() => {
     let cancelled = false
@@ -1230,6 +1580,7 @@ function DataCollection() {
     return (
       <InterviewWorkspace
         interviewId={activeInterviewId}
+        userId={userId}
         onClose={() => setActiveInterviewId(null)}
         onComplete={() => setReloadKey((current) => current + 1)}
       />
@@ -1299,6 +1650,35 @@ function DataCollection() {
         </div>
       </form>
 
+      {savedOfflineDrafts.length > 0 && (
+        <section className="panel survey-management">
+          <h3>Protected offline drafts</h3>
+          <p>These drafts are encrypted on this device. Unlock each with its passphrase before syncing.</p>
+          <div className="table-scroll">
+            <table>
+              <thead><tr><th>Interview</th><th>Last saved</th><th>Action</th></tr></thead>
+              <tbody>
+                {savedOfflineDrafts.map((draft) => (
+                  <tr key={draft.interviewId}>
+                    <td>INT-{String(draft.interviewId).padStart(6, '0')}</td>
+                    <td>{new Date(draft.savedAt).toLocaleString()}</td>
+                    <td>
+                      <button
+                        className="secondary-button"
+                        type="button"
+                        onClick={() => setActiveInterviewId(draft.interviewId)}
+                      >
+                        Unlock draft
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
       <section className="panel survey-management">
         <h3>Interviews for selected survey</h3>
         <div className="table-scroll">
@@ -1331,13 +1711,71 @@ function DataCollection() {
   )
 }
 
-function InterviewWorkspace({ interviewId, onClose, onComplete }) {
+function getVisibleInterviewQuestions(questions, answerValues) {
+  const questionsByKey = new Map(
+    questions.map((question) => [String(question.question_key), question]),
+  )
+  const visibleQuestions = []
+  const visibleIds = new Set()
+  for (const question of questions) {
+    if (!question.display_source_key) {
+      visibleQuestions.push(question)
+      visibleIds.add(question.id)
+      continue
+    }
+
+    const source = questionsByKey.get(String(question.display_source_key))
+    if (!source || !visibleIds.has(source.id)) continue
+    const answer = answerValues[source.id]
+    const empty = answer === null || answer === undefined || answer === ''
+      || (Array.isArray(answer) && answer.length === 0)
+    let matches = false
+    if (question.display_operator === 'is_empty') {
+      matches = empty
+    } else if (question.display_operator === 'is_not_empty') {
+      matches = !empty
+    } else if (!empty && question.display_operator === 'equals') {
+      matches = answer === question.display_value
+    } else if (!empty && question.display_operator === 'not_equals') {
+      matches = answer !== question.display_value
+    } else if (!empty && question.display_operator === 'contains') {
+      matches = typeof answer === 'string'
+        ? answer.includes(question.display_value)
+        : Array.isArray(answer) && answer.includes(question.display_value)
+    }
+    if (matches) {
+      visibleQuestions.push(question)
+      visibleIds.add(question.id)
+    }
+  }
+  return visibleQuestions
+}
+
+function getInterviewSubmission(currentSession, answerValues) {
+  const questions = currentSession.questionnaire.sections.flatMap((section) => section.questions)
+  return getVisibleInterviewQuestions(questions, answerValues).map((question) => ({
+    question: question.id,
+    answer: answerValues[question.id] ?? (question.question_type === 'multiple_choice' ? [] : null),
+  }))
+}
+
+function InterviewWorkspace({ interviewId, userId, onClose, onComplete }) {
   const [session, setSession] = useState(null)
   const [answers, setAnswers] = useState({})
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
+  const [offlinePassphrase, setOfflinePassphrase] = useState('')
+  const [offlineContext, setOfflineContext] = useState(null)
+  const [offlineDraftAvailable, setOfflineDraftAvailable] = useState(false)
+  const [offlineDraftChecked, setOfflineDraftChecked] = useState(false)
+  const [offlineStorageError, setOfflineStorageError] = useState('')
+  const [syncPending, setSyncPending] = useState(false)
+  const [queuedCompletion, setQueuedCompletion] = useState(false)
+  const offlineDraftId = `user:${userId}:interview:${interviewId}`
+  const latestDraftRef = useRef(null)
+  const syncingRef = useRef(false)
 
   useEffect(() => {
     let cancelled = false
@@ -1349,10 +1787,16 @@ function InterviewWorkspace({ interviewId, onClose, onComplete }) {
         if (!cancelled) {
           setSession(data)
           const initial = {}
-          data.questionnaire.sections.forEach((section) => section.questions.forEach((question) => {
+          const questionnaireQuestions = data.questionnaire.sections.flatMap((section) => section.questions)
+          questionnaireQuestions.forEach((question) => {
             initial[question.id] = question.answer ?? (question.question_type === 'multiple_choice' ? [] : '')
-          }))
-          setAnswers(initial)
+          })
+          const visibleIds = new Set(
+            getVisibleInterviewQuestions(questionnaireQuestions, initial).map((question) => question.id),
+          )
+          setAnswers(Object.fromEntries(
+            Object.entries(initial).filter(([questionId]) => visibleIds.has(Number(questionId))),
+          ))
         }
       } catch (requestError) {
         if (!cancelled) setError(requestError.message)
@@ -1364,28 +1808,213 @@ function InterviewWorkspace({ interviewId, onClose, onComplete }) {
     return () => { cancelled = true }
   }, [interviewId])
 
+  useEffect(() => {
+    let cancelled = false
+    hasOfflineDraft(offlineDraftId).then((draftExists) => {
+      if (!cancelled) {
+        setOfflineDraftAvailable(draftExists)
+        setOfflineDraftChecked(true)
+      }
+    }).catch((storageError) => {
+      if (!cancelled) {
+        setOfflineStorageError(storageError.message)
+        setOfflineDraftChecked(true)
+      }
+    })
+    return () => { cancelled = true }
+  }, [offlineDraftId])
+
   const questions = session?.questionnaire?.sections.flatMap((section) => section.questions) || []
-  const requiredQuestions = questions.filter((question) => question.required)
+  const visibleQuestions = getVisibleInterviewQuestions(questions, answers)
+  const visibleQuestionIds = new Set(visibleQuestions.map((question) => question.id))
+  const requiredQuestions = visibleQuestions.filter((question) => question.required)
   const answeredRequired = requiredQuestions.filter((question) => {
     const value = answers[question.id]
     return value !== undefined && value !== null && value !== '' && !(Array.isArray(value) && value.length === 0)
   }).length
 
   function setAnswer(question, value) {
-    setAnswers((current) => ({ ...current, [question.id]: value }))
+    setAnswers((current) => {
+      const next = { ...current, [question.id]: value }
+      const visibleIds = new Set(
+        getVisibleInterviewQuestions(questions, next).map((item) => item.id),
+      )
+      return Object.fromEntries(
+        Object.entries(next).filter(([questionId]) => visibleIds.has(Number(questionId))),
+      )
+    })
     setError('')
     setMessage('')
   }
+
+  async function enableProtectedDrafts() {
+    setError('')
+    setMessage('')
+    try {
+      const context = await createOfflineEncryptionContext(offlinePassphrase)
+      await saveOfflineDraft(offlineDraftId, {
+        userId: String(userId),
+        interviewId,
+        session,
+        answers,
+        complete: false,
+      }, context)
+      setOfflineContext(context)
+      setOfflineDraftAvailable(true)
+      setOfflinePassphrase('')
+      setMessage('Protected offline saving is enabled for this interview.')
+    } catch (storageError) {
+      setError(storageError.message)
+    }
+  }
+
+  async function unlockProtectedDraft() {
+    setError('')
+    setMessage('')
+    try {
+      const saved = await loadOfflineDraft(offlineDraftId, offlinePassphrase)
+      if (!saved) {
+        setOfflineDraftAvailable(false)
+        setError('No protected offline draft was found for this interview.')
+        return
+      }
+      if (
+        String(saved.draft.userId) !== String(userId)
+        || String(saved.draft.interviewId) !== String(interviewId)
+        || !saved.draft.session?.questionnaire
+        || typeof saved.draft.answers !== 'object'
+      ) {
+        setError('The protected draft does not match this user and interview.')
+        return
+      }
+      setSession(saved.draft.session)
+      setAnswers(saved.draft.answers)
+      setOfflineContext(saved.context)
+      setQueuedCompletion(Boolean(saved.draft.complete))
+      setSyncPending(true)
+      setOfflinePassphrase('')
+      setMessage('Protected offline draft unlocked. It will sync when a connection is available.')
+    } catch (storageError) {
+      setError(storageError.message)
+    }
+  }
+
+  const synchronizeOfflineDraft = useCallback(async () => {
+    if (!syncPending || !offlineContext || !session || syncingRef.current) return
+
+    syncingRef.current = true
+    setSaving(true)
+    setError('')
+    try {
+      const serverSession = await apiRequest(
+        API_BASE_URL + '/interviews/' + interviewId + '/session/',
+      )
+      const submittedAnswers = getInterviewSubmission(session, answers)
+      if (serverSession.interview.status === 'completed') {
+        const remoteAnswers = getInterviewSubmission(
+          serverSession,
+          Object.fromEntries(
+            serverSession.questionnaire.sections
+              .flatMap((section) => section.questions)
+              .map((question) => [
+                question.id,
+                question.answer ?? (question.question_type === 'multiple_choice' ? [] : null),
+              ]),
+          ),
+        )
+        const byQuestionId = (items) => items
+          .slice()
+          .sort((left, right) => left.question - right.question)
+        if (JSON.stringify(byQuestionId(submittedAnswers)) !== JSON.stringify(byQuestionId(remoteAnswers))) {
+          throw new Error('This interview was completed elsewhere with different answers. The protected draft was kept for review.')
+        }
+        await deleteOfflineDraft(offlineDraftId)
+        setOfflineDraftAvailable(false)
+        setOfflineContext(null)
+        setSyncPending(false)
+        setQueuedCompletion(false)
+        setSession(serverSession)
+        setMessage('This interview was already submitted with the same answers; the protected local copy was removed.')
+        onComplete()
+        return
+      }
+
+      const result = await apiRequest(
+        API_BASE_URL + '/interviews/' + interviewId + '/session/',
+        {
+          method: 'PUT',
+          body: { answers: submittedAnswers, complete: queuedCompletion },
+        },
+      )
+      await deleteOfflineDraft(offlineDraftId)
+      setOfflineDraftAvailable(false)
+      setOfflineContext(null)
+      setSyncPending(false)
+      setQueuedCompletion(false)
+      if (queuedCompletion) {
+        setSession((current) => ({
+          ...current,
+          interview: { ...current.interview, status: 'completed' },
+        }))
+      }
+      setMessage(result.detail)
+      onComplete()
+    } catch (syncError) {
+      setError(syncError.message)
+    } finally {
+      syncingRef.current = false
+      setSaving(false)
+    }
+  }, [
+    answers,
+    interviewId,
+    offlineContext,
+    offlineDraftId,
+    onComplete,
+    queuedCompletion,
+    session,
+    syncPending,
+  ])
+
+  useEffect(() => {
+    if (!offlineContext || !session) return undefined
+    latestDraftRef.current = {
+      userId: String(userId),
+      interviewId,
+      session,
+      answers,
+      complete: queuedCompletion,
+    }
+    const timer = window.setTimeout(() => {
+      saveOfflineDraft(offlineDraftId, latestDraftRef.current, offlineContext)
+        .then(() => setOfflineDraftAvailable(true))
+        .catch((storageError) => setOfflineStorageError(storageError.message))
+    }, 500)
+    return () => window.clearTimeout(timer)
+  }, [
+    answers,
+    interviewId,
+    offlineContext,
+    offlineDraftId,
+    queuedCompletion,
+    session,
+    userId,
+  ])
+
+  useEffect(() => {
+    window.addEventListener('online', synchronizeOfflineDraft)
+    return () => window.removeEventListener('online', synchronizeOfflineDraft)
+  }, [synchronizeOfflineDraft])
 
   function renderQuestion(question) {
     const value = answers[question.id]
     const inputStyle = { minHeight: '38px', padding: '8px 10px', border: '1px solid #d9e0e4', borderRadius: '5px', background: '#fff', color: '#34434b', font: 'inherit' }
     if (question.question_type === 'long_text') {
-      return <textarea rows="4" aria-label={question.label} style={inputStyle} value={value ?? ''} onChange={(event) => setAnswer(question, event.target.value)} disabled={session.interview.status === 'completed'} />
+      return <textarea rows="4" aria-label={question.label} style={inputStyle} minLength={question.min_length ?? undefined} maxLength={question.max_length ?? 10000} value={value ?? ''} onChange={(event) => setAnswer(question, event.target.value)} disabled={!offlineDraftChecked || session.interview.status === 'completed' || (offlineDraftAvailable && !offlineContext) || queuedCompletion} />
     }
     if (question.question_type === 'single_choice' || question.question_type === 'dropdown') {
       return (
-        <select aria-label={question.label} style={inputStyle} value={value ?? ''} onChange={(event) => setAnswer(question, event.target.value)} disabled={session.interview.status === 'completed'}>
+        <select aria-label={question.label} style={inputStyle} value={value ?? ''} onChange={(event) => setAnswer(question, event.target.value)} disabled={!offlineDraftChecked || session.interview.status === 'completed' || (offlineDraftAvailable && !offlineContext) || queuedCompletion}>
           <option value="">Select an answer</option>
           {question.options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
         </select>
@@ -1400,18 +2029,29 @@ function InterviewWorkspace({ interviewId, onClose, onComplete }) {
               <input
                 type="checkbox"
                 checked={selected.includes(option.value)}
-                disabled={session.interview.status === 'completed'}
+                disabled={!offlineDraftChecked || session.interview.status === 'completed' || (offlineDraftAvailable && !offlineContext) || queuedCompletion || (
+                  question.max_selections !== null
+                  && question.max_selections !== undefined
+                  && selected.length >= question.max_selections
+                  && !selected.includes(option.value)
+                )}
                 onChange={(event) => setAnswer(question, event.target.checked ? [...selected, option.value] : selected.filter((item) => item !== option.value))}
               />
               {option.label}
             </label>
           ))}
+          {(question.min_selections !== null || question.max_selections !== null) && (
+            <small>
+              Select {question.min_selections ?? 0}
+              {question.max_selections !== null ? ` to ${question.max_selections}` : ' or more'} options.
+            </small>
+          )}
         </div>
       )
     }
     if (question.question_type === 'yes_no') {
       return (
-        <select aria-label={question.label} style={inputStyle} value={value === true ? 'true' : value === false ? 'false' : ''} onChange={(event) => setAnswer(question, event.target.value === '' ? '' : event.target.value === 'true')} disabled={session.interview.status === 'completed'}>
+        <select aria-label={question.label} style={inputStyle} value={value === true ? 'true' : value === false ? 'false' : ''} onChange={(event) => setAnswer(question, event.target.value === '' ? '' : event.target.value === 'true')} disabled={!offlineDraftChecked || session.interview.status === 'completed' || (offlineDraftAvailable && !offlineContext) || queuedCompletion}>
           <option value="">Select an answer</option><option value="true">Yes</option><option value="false">No</option>
         </select>
       )
@@ -1422,26 +2062,63 @@ function InterviewWorkspace({ interviewId, onClose, onComplete }) {
         type={type}
         aria-label={question.label}
         style={inputStyle}
+        min={type === 'number' ? question.min_value ?? undefined : undefined}
+        max={type === 'number' ? question.max_value ?? undefined : undefined}
+        minLength={type === 'text' ? question.min_length ?? undefined : undefined}
+        maxLength={type === 'text' ? question.max_length ?? 10000 : undefined}
         value={value ?? ''}
         onChange={(event) => setAnswer(question, type === 'number' && event.target.value !== '' ? Number(event.target.value) : event.target.value)}
-        disabled={session.interview.status === 'completed'}
+        disabled={!offlineDraftChecked || session.interview.status === 'completed' || (offlineDraftAvailable && !offlineContext) || queuedCompletion}
       />
     )
   }
 
   async function saveSession(complete) {
+    if (offlineDraftAvailable && !offlineContext) {
+      setError('Unlock the existing protected offline draft before saving this interview.')
+      return
+    }
+
     setSaving(true)
     setError('')
     setMessage('')
-    const submittedAnswers = questions.map((question) => ({
-      question: question.id,
-      answer: answers[question.id] ?? (question.question_type === 'multiple_choice' ? [] : null),
-    }))
+    const submittedAnswers = getInterviewSubmission(session, answers)
     try {
+      if (!navigator.onLine) {
+        if (!offlineContext) {
+          throw new Error('You are offline. Enable passphrase-protected offline saving before continuing.')
+        }
+        await saveOfflineDraft(offlineDraftId, {
+          userId: String(userId),
+          interviewId,
+          session,
+          answers,
+          complete,
+        }, offlineContext)
+        setOfflineDraftAvailable(true)
+        setSyncPending(true)
+        setQueuedCompletion(complete)
+        setMessage(complete
+          ? 'Interview encrypted on this device and queued for submission.'
+          : 'Progress encrypted on this device and queued to sync.')
+        return
+      }
+
       const result = await apiRequest(API_BASE_URL + '/interviews/' + interviewId + '/session/', {
         method: 'PUT',
         body: { answers: submittedAnswers, complete },
       })
+      if (offlineContext) {
+        try {
+          await deleteOfflineDraft(offlineDraftId)
+          setOfflineDraftAvailable(false)
+          setOfflineContext(null)
+        } catch (storageError) {
+          setOfflineStorageError(storageError.message)
+        }
+      }
+      setSyncPending(false)
+      setQueuedCompletion(false)
       if (complete) {
         setSession((current) => ({ ...current, interview: { ...current.interview, status: 'completed' } }))
         setMessage(result.detail)
@@ -1450,10 +2127,81 @@ function InterviewWorkspace({ interviewId, onClose, onComplete }) {
         setMessage(result.detail)
       }
     } catch (requestError) {
-      setError(requestError.message)
+      if (!requestError.status && offlineContext) {
+        try {
+          await saveOfflineDraft(offlineDraftId, {
+            userId: String(userId),
+            interviewId,
+            session,
+            answers,
+            complete,
+          }, offlineContext)
+          setOfflineDraftAvailable(true)
+          setSyncPending(true)
+          setQueuedCompletion(complete)
+          setMessage(complete
+            ? 'Connection failed. Interview encrypted on this device and queued for submission.'
+            : 'Connection failed. Progress encrypted on this device and queued to sync.')
+        } catch (storageError) {
+          setError(storageError.message)
+        }
+      } else {
+        setError(requestError.message)
+      }
     } finally {
       setSaving(false)
     }
+  }
+
+  function renderOfflineDraftControls() {
+    return (
+      <section className="offline-draft-panel">
+        <div>
+          <strong>Protected offline drafts</strong>
+          <p>Drafts are encrypted on this device with AES-GCM. Your passphrase is never sent to the server or saved by the app. Keep it safe; there is no recovery option.</p>
+        </div>
+        {offlineStorageError && <p role="alert" className="form-error">{offlineStorageError}</p>}
+        {offlineContext ? (
+          <div className="offline-draft-status">
+            <span>Passphrase-protected auto-save is enabled on this device.</span>
+            {syncPending && (
+              <button
+                className="secondary-button"
+                type="button"
+                disabled={saving || !navigator.onLine}
+                onClick={synchronizeOfflineDraft}
+              >
+                {saving ? 'Syncing...' : 'Sync queued draft'}
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="offline-draft-form">
+            <label>
+              {offlineDraftAvailable ? 'Enter your offline passphrase' : 'Create an offline passphrase'}
+              <input
+                type="password"
+                autoComplete="new-password"
+                minLength={12}
+                value={offlinePassphrase}
+                onChange={(event) => setOfflinePassphrase(event.target.value)}
+              />
+            </label>
+            <button
+              className="secondary-button"
+              type="button"
+              disabled={!offlineDraftChecked || offlinePassphrase.length < 12 || loading}
+              onClick={offlineDraftAvailable ? unlockProtectedDraft : enableProtectedDrafts}
+            >
+              {offlineDraftAvailable ? 'Unlock protected draft' : 'Enable protected offline saving'}
+            </button>
+            {offlineDraftAvailable && (
+              <p>Unlock this saved draft before editing or saving. A different passphrase will not overwrite it.</p>
+            )}
+          </div>
+        )}
+      </section>
+    )
   }
 
   if (loading) return <section className="panel"><p className="empty-state">Loading interview questionnaire...</p></section>
@@ -1462,7 +2210,8 @@ function InterviewWorkspace({ interviewId, onClose, onComplete }) {
     return (
       <section className="panel interview-workspace">
         {error && <p role="alert" className="form-error">{error}</p>}
-        <p>Publish a questionnaire for this survey in the Questionnaires module, then reopen this interview.</p>
+        {renderOfflineDraftControls()}
+        <p>The interview session could not be loaded. Reconnect and retry, or unlock a protected offline draft if one is available.</p>
         <button className="secondary-button" type="button" onClick={onClose}>Back to Data Collection</button>
       </section>
     )
@@ -1478,25 +2227,38 @@ function InterviewWorkspace({ interviewId, onClose, onComplete }) {
         </div>
         <button className="secondary-button" type="button" onClick={onClose}>Back to Data Collection</button>
       </div>
+      {renderOfflineDraftControls()}
       {error && <p role="alert" className="form-error">{error}</p>}
       {message && <p role="status" className="saved-message">{message}</p>}
       {session.questionnaire.sections.map((section) => (
+        section.questions.some((question) => visibleQuestionIds.has(question.id)) && (
         <section className="interview-section" key={section.id}>
           <h4>{section.title}</h4>
           {section.description && <p>{section.description}</p>}
-          {section.questions.map((question, index) => (
+          {section.questions.filter((question) => visibleQuestionIds.has(question.id)).map((question) => (
             <div className="interview-question" key={question.id}>
               <span>{question.label}{question.required && <em> *</em>}</span>
               {renderQuestion(question)}
             </div>
           ))}
         </section>
+        )
       ))}
       {!completed && (
         <div className="interview-actions">
-          <span>{requiredQuestions.length ? answeredRequired + ' required answers entered' : 'No required questions in this questionnaire'}</span>
-          <button className="secondary-button" type="button" disabled={saving} onClick={() => saveSession(false)}>{saving ? 'Saving...' : 'Save Progress'}</button>
-          <button className="primary-button" type="button" disabled={saving} onClick={() => saveSession(true)}>{saving ? 'Submitting...' : 'Submit Interview'}</button>
+          <span>
+            {queuedCompletion
+              ? 'Submission is encrypted and queued until sync succeeds.'
+              : requiredQuestions.length
+                ? answeredRequired + ' required answers entered'
+                : 'No required questions in this questionnaire'}
+          </span>
+          {!queuedCompletion && (
+            <>
+              <button className="secondary-button" type="button" disabled={saving || !offlineDraftChecked || (offlineDraftAvailable && !offlineContext)} onClick={() => saveSession(false)}>{saving ? 'Saving...' : 'Save Progress'}</button>
+              <button className="primary-button" type="button" disabled={saving || !offlineDraftChecked || (offlineDraftAvailable && !offlineContext)} onClick={() => saveSession(true)}>{saving ? 'Submitting...' : 'Submit Interview'}</button>
+            </>
+          )}
         </div>
       )}
     </section>
@@ -1507,9 +2269,10 @@ function HouseholdManagement() {
   const [search, setSearch] = useState('')
   const [households, setHouseholds] = useState([])
   const [surveys, setSurveys] = useState([])
+  const [samplingUnits, setSamplingUnits] = useState([])
   const [selectedHouseholdId, setSelectedHouseholdId] = useState('')
   const [members, setMembers] = useState([])
-  const [form, setForm] = useState({ survey: '', district: '', parish: '', village_ea: '', region: '' })
+  const [form, setForm] = useState({ survey: '', sampling_unit: '', district: '', parish: '', village_ea: '', region: '' })
   const [showForm, setShowForm] = useState(false)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -1524,13 +2287,15 @@ function HouseholdManagement() {
       setLoading(true)
       setError('')
       try {
-        const [householdData, surveyData] = await Promise.all([
+        const [householdData, surveyData, samplingUnitData] = await Promise.all([
           apiRequest(`${API_BASE_URL}/households/`),
           apiRequest(`${API_BASE_URL}/surveys/`),
+          apiRequest(`${API_BASE_URL}/sampling-units/`),
         ])
         if (cancelled) return
         setHouseholds(householdData)
         setSurveys(surveyData)
+        setSamplingUnits(samplingUnitData)
         setSelectedHouseholdId((current) => {
           const currentExists = householdData.some((household) => String(household.id) === String(current))
           return currentExists ? current : householdData[0] ? String(householdData[0].id) : ''
@@ -1580,7 +2345,11 @@ function HouseholdManagement() {
 
   function updateForm(event) {
     const { name, value } = event.target
-    setForm((current) => ({ ...current, [name]: value }))
+    setForm((current) => ({
+      ...current,
+      [name]: value,
+      ...(name === 'survey' ? { sampling_unit: '' } : {}),
+    }))
   }
 
   async function saveHousehold(event) {
@@ -1593,13 +2362,14 @@ function HouseholdManagement() {
         method: 'POST',
         body: {
           survey: Number(form.survey),
+          sampling_unit: form.sampling_unit ? Number(form.sampling_unit) : null,
           district: form.district.trim(),
           parish: form.parish.trim(),
           village_ea: form.village_ea.trim(),
           region: form.region,
         },
       })
-      setForm({ survey: form.survey, district: '', parish: '', village_ea: '', region: '' })
+      setForm({ survey: form.survey, sampling_unit: '', district: '', parish: '', village_ea: '', region: '' })
       setShowForm(false)
       setSelectedHouseholdId(String(household.id))
       setMessage(`Household ${household.household_id} added.`)
@@ -1646,17 +2416,19 @@ function HouseholdManagement() {
                 {surveys.map((survey) => <option key={survey.id} value={survey.id}>{survey.name}</option>)}
               </select>
             </label>
+            <label>
+              Sampling unit
+              <select name="sampling_unit" value={form.sampling_unit} onChange={updateForm}>
+                <option value="">Not assigned</option>
+                {samplingUnits
+                  .filter((unit) => String(unit.survey) === String(form.survey))
+                  .map((unit) => <option key={unit.id} value={unit.id}>{unit.code} · {unit.village_ea}</option>)}
+              </select>
+            </label>
             <label>District<input name="district" value={form.district} onChange={updateForm} required /></label>
             <label>Parish<input name="parish" value={form.parish} onChange={updateForm} required /></label>
             <label>EA / Village<input name="village_ea" value={form.village_ea} onChange={updateForm} required /></label>
-            <label>
-              Region
-              <select name="region" value={form.region} onChange={updateForm} required>
-                <option value="">Select Region</option>
-                <option value="Central">Central</option><option value="Eastern">Eastern</option>
-                <option value="Northern">Northern</option><option value="Western">Western</option>
-              </select>
-            </label>
+            <label>Region<input name="region" value={form.region} onChange={updateForm} required /></label>
             <div style={{ display: 'flex', alignItems: 'end', gap: '8px' }}>
               <button className="primary-button" type="submit" disabled={saving}>{saving ? 'Saving...' : 'Save Household'}</button>
               <button className="secondary-button" type="button" onClick={() => setShowForm(false)}>Cancel</button>
@@ -1667,11 +2439,11 @@ function HouseholdManagement() {
         <div className="table-scroll">
           <table>
             <thead>
-              <tr><th>HH ID</th><th>District</th><th>Parish</th><th>EA / Village</th><th>Members</th><th>Actions</th></tr>
+              <tr><th>HH ID</th><th>Sampling unit</th><th>District</th><th>Parish</th><th>EA / Village</th><th>Members</th><th>Actions</th></tr>
             </thead>
             <tbody>
               {loading ? (
-                <tr><td colSpan="6" className="empty-state">Loading households...</td></tr>
+                <tr><td colSpan="7" className="empty-state">Loading households...</td></tr>
               ) : visibleHouseholds.map((household) => (
                 <tr key={household.id} style={{ background: String(selectedHouseholdId) === String(household.id) ? '#f2f5f6' : undefined }}>
                   <td>
@@ -1679,6 +2451,7 @@ function HouseholdManagement() {
                       {household.household_id}
                     </button>
                   </td>
+                  <td>{household.sampling_unit_code || '—'}</td>
                   <td>{household.district}</td>
                   <td>{household.parish}</td>
                   <td>{household.village_ea}</td>
@@ -1687,7 +2460,7 @@ function HouseholdManagement() {
                 </tr>
               ))}
               {!loading && visibleHouseholds.length === 0 && (
-                <tr><td colSpan="6" className="empty-state">{search ? 'No matching households found.' : 'No households yet. Add the first household.'}</td></tr>
+                <tr><td colSpan="7" className="empty-state">{search ? 'No matching households found.' : 'No households yet. Add the first household.'}</td></tr>
               )}
             </tbody>
           </table>
@@ -1730,6 +2503,615 @@ function HouseholdManagement() {
     </div>
   )
 }
+
+function FieldOperationsManagement() {
+  const [surveys, setSurveys] = useState([])
+  const [areas, setAreas] = useState([])
+  const [teams, setTeams] = useState([])
+  const [assignments, setAssignments] = useState([])
+  const [memberships, setMemberships] = useState([])
+  const [selectedSurvey, setSelectedSurvey] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  const [reloadKey, setReloadKey] = useState(0)
+  const [teamForm, setTeamForm] = useState({ name: '', supervisor: '' })
+  const [assignmentForm, setAssignmentForm] = useState({ user: '', geography_area: '', team: '' })
+
+  useEffect(() => {
+    let cancelled = false
+    async function loadData() {
+      setLoading(true)
+      setError('')
+      try {
+        const [surveyData, areaData, teamData, assignmentData] = await Promise.all([
+          apiRequest(`${API_BASE_URL}/surveys/`),
+          apiRequest(`${API_BASE_URL}/geography-areas/`),
+          apiRequest(`${API_BASE_URL}/field-teams/`),
+          apiRequest(`${API_BASE_URL}/field-assignments/`),
+        ])
+        if (cancelled) return
+        setSurveys(surveyData)
+        setAreas(areaData)
+        setTeams(teamData)
+        setAssignments(assignmentData)
+        setSelectedSurvey((current) => (
+          surveyData.some((survey) => String(survey.id) === String(current))
+            ? current
+            : surveyData[0] ? String(surveyData[0].id) : ''
+        ))
+      } catch (requestError) {
+        if (!cancelled) setError(requestError.message)
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    }
+    loadData()
+    return () => { cancelled = true }
+  }, [reloadKey])
+
+  useEffect(() => {
+    let cancelled = false
+    if (!selectedSurvey) {
+      setMemberships([])
+      return () => { cancelled = true }
+    }
+    async function loadMemberships() {
+      try {
+        const data = await apiRequest(`${API_BASE_URL}/survey-memberships/?survey=${selectedSurvey}`)
+        if (!cancelled) {
+          setMemberships(data.filter((membership) => String(membership.survey) === selectedSurvey))
+        }
+      } catch (requestError) {
+        if (!cancelled) setError(requestError.message)
+      }
+    }
+    loadMemberships()
+    return () => { cancelled = true }
+  }, [selectedSurvey])
+
+  const surveyTeams = teams.filter((team) => String(team.survey) === selectedSurvey)
+  const surveyAreas = areas.filter((area) => (
+    String(area.survey) === selectedSurvey && area.level === 'enumeration_area'
+  ))
+  const surveyAssignments = assignments.filter((assignment) => String(assignment.survey) === selectedSurvey)
+  const fieldOfficers = memberships.filter((membership) => (
+    membership.is_active && membership.role === 'field_officer'
+  ))
+  const supervisors = memberships.filter((membership) => (
+    membership.is_active && ['manager', 'supervisor'].includes(membership.role)
+  ))
+
+  function updateTeamForm(event) {
+    const { name, value } = event.target
+    setTeamForm((current) => ({ ...current, [name]: value }))
+  }
+
+  function updateAssignmentForm(event) {
+    const { name, value } = event.target
+    setAssignmentForm((current) => ({ ...current, [name]: value }))
+  }
+
+  async function createTeam(event) {
+    event.preventDefault()
+    setSaving(true)
+    setError('')
+    setMessage('')
+    try {
+      const created = await apiRequest(`${API_BASE_URL}/field-teams/`, {
+        method: 'POST',
+        body: {
+          survey: Number(selectedSurvey),
+          name: teamForm.name.trim(),
+          supervisor: Number(teamForm.supervisor),
+        },
+      })
+      setMessage(`Field team ${created.name} created.`)
+      setTeamForm({ name: '', supervisor: '' })
+      setReloadKey((current) => current + 1)
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function createAssignment(event) {
+    event.preventDefault()
+    setSaving(true)
+    setError('')
+    setMessage('')
+    try {
+      const created = await apiRequest(`${API_BASE_URL}/field-assignments/`, {
+        method: 'POST',
+        body: {
+          survey: Number(selectedSurvey),
+          user: Number(assignmentForm.user),
+          geography_area: Number(assignmentForm.geography_area),
+          team: assignmentForm.team ? Number(assignmentForm.team) : null,
+        },
+      })
+      setMessage(`${created.username} assigned to ${created.geography_area_name}.`)
+      setAssignmentForm({ user: '', geography_area: '', team: '' })
+      setReloadKey((current) => current + 1)
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function deactivateAssignment(assignment) {
+    setError('')
+    setMessage('')
+    try {
+      await apiRequest(`${API_BASE_URL}/field-assignments/${assignment.id}/`, {
+        method: 'PATCH',
+        body: { is_active: false },
+      })
+      setMessage(`Assignment for ${assignment.username} deactivated.`)
+      setReloadKey((current) => current + 1)
+    } catch (requestError) {
+      setError(requestError.message)
+    }
+  }
+
+  return (
+    <div style={{ display: 'grid', gap: '14px' }}>
+      <section className="panel survey-management">
+        <div className="survey-toolbar">
+          <label>
+            Survey
+            <select value={selectedSurvey} onChange={(event) => setSelectedSurvey(event.target.value)}>
+              {surveys.map((survey) => <option key={survey.id} value={survey.id}>{survey.name}</option>)}
+            </select>
+          </label>
+          <button className="secondary-button" type="button" onClick={() => setReloadKey((current) => current + 1)} disabled={loading}>
+            Refresh
+          </button>
+        </div>
+        {error && <p role="alert" className="form-error">{error}</p>}
+        {message && <p role="status" className="saved-message">{message}</p>}
+        {loading && <p className="empty-state">Loading field operations...</p>}
+        {!loading && !surveys.length && <p className="empty-state">Create a survey before configuring field operations.</p>}
+
+        {selectedSurvey && (
+          <>
+            <form onSubmit={createTeam} className="collection-fields">
+              <label>Team name<input name="name" value={teamForm.name} onChange={updateTeamForm} required maxLength="100" /></label>
+              <label>
+                Supervisor
+                <select name="supervisor" value={teamForm.supervisor} onChange={updateTeamForm} required>
+                  <option value="">Select a manager or supervisor</option>
+                  {supervisors.map((member) => <option key={member.user} value={member.user}>{member.username}</option>)}
+                </select>
+              </label>
+              <button className="primary-button" type="submit" disabled={saving || !supervisors.length}>
+                {saving ? 'Saving...' : 'Create Team'}
+              </button>
+            </form>
+
+            <form onSubmit={createAssignment} className="collection-fields" style={{ marginTop: '14px' }}>
+              <label>
+                Field officer
+                <select name="user" value={assignmentForm.user} onChange={updateAssignmentForm} required>
+                  <option value="">Select a field officer</option>
+                  {fieldOfficers.map((member) => <option key={member.user} value={member.user}>{member.username}</option>)}
+                </select>
+              </label>
+              <label>
+                Enumeration area
+                <select name="geography_area" value={assignmentForm.geography_area} onChange={updateAssignmentForm} required>
+                  <option value="">Select an area</option>
+                  {surveyAreas.map((area) => <option key={area.id} value={area.id}>{area.code} · {area.name}</option>)}
+                </select>
+              </label>
+              <label>
+                Team
+                <select name="team" value={assignmentForm.team} onChange={updateAssignmentForm}>
+                  <option value="">No team</option>
+                  {surveyTeams.map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}
+                </select>
+              </label>
+              <button className="primary-button" type="submit" disabled={saving || !fieldOfficers.length || !surveyAreas.length}>
+                {saving ? 'Saving...' : 'Assign Area'}
+              </button>
+            </form>
+          </>
+        )}
+      </section>
+
+      <section className="panel survey-management">
+        <h3>Field teams</h3>
+        <div className="table-scroll">
+          <table>
+            <thead><tr><th>Team</th><th>Supervisor</th><th>Active assignments</th></tr></thead>
+            <tbody>
+              {surveyTeams.map((team) => (
+                <tr key={team.id}><td>{team.name}</td><td>{team.supervisor_username}</td><td>{team.assignment_count}</td></tr>
+              ))}
+              {!loading && surveyTeams.length === 0 && <tr><td colSpan="3" className="empty-state">No teams have been created.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+        <h3>Geographic assignments</h3>
+        <div className="table-scroll">
+          <table>
+            <thead><tr><th>Field officer</th><th>Enumeration area</th><th>Team</th><th>Status</th><th>Action</th></tr></thead>
+            <tbody>
+              {surveyAssignments.map((assignment) => (
+                <tr key={assignment.id}>
+                  <td>{assignment.username}</td><td>{assignment.geography_area_name}</td><td>{assignment.team_name || '—'}</td>
+                  <td>{assignment.is_active ? 'Active' : 'Inactive'}</td>
+                  <td>{assignment.is_active && <button className="secondary-button" type="button" onClick={() => deactivateAssignment(assignment)}>Deactivate</button>}</td>
+                </tr>
+              ))}
+              {!loading && surveyAssignments.length === 0 && <tr><td colSpan="5" className="empty-state">No geographic assignments have been configured.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  )
+}
+
+const geographyLevels = [
+  { value: 'region', label: 'Region' },
+  { value: 'district', label: 'District' },
+  { value: 'parish', label: 'Parish' },
+  { value: 'enumeration_area', label: 'Enumeration area' },
+]
+
+function GeographyManagement() {
+  const [surveys, setSurveys] = useState([])
+  const [areas, setAreas] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  const [reloadKey, setReloadKey] = useState(0)
+  const [form, setForm] = useState({
+    survey: '',
+    level: 'region',
+    parent: '',
+    code: '',
+    name: '',
+  })
+
+  useEffect(() => {
+    let cancelled = false
+    async function loadData() {
+      setLoading(true)
+      setError('')
+      try {
+        const [surveyData, areaData] = await Promise.all([
+          apiRequest(`${API_BASE_URL}/surveys/`),
+          apiRequest(`${API_BASE_URL}/geography-areas/`),
+        ])
+        if (cancelled) return
+        setSurveys(surveyData)
+        setAreas(areaData)
+        setForm((current) => ({
+          ...current,
+          survey: current.survey || (surveyData[0] ? String(surveyData[0].id) : ''),
+        }))
+      } catch (requestError) {
+        if (!cancelled) setError(requestError.message)
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    }
+    loadData()
+    return () => { cancelled = true }
+  }, [reloadKey])
+
+  const levelIndex = geographyLevels.findIndex((level) => level.value === form.level)
+  const parentLevel = geographyLevels[levelIndex - 1]
+  const parentAreas = parentLevel
+    ? areas.filter((area) => String(area.survey) === String(form.survey) && area.level === parentLevel.value)
+    : []
+
+  function updateForm(event) {
+    const { name, value } = event.target
+    setForm((current) => ({
+      ...current,
+      [name]: value,
+      ...(name === 'survey' || name === 'level' ? { parent: '' } : {}),
+    }))
+  }
+
+  async function saveArea(event) {
+    event.preventDefault()
+    setSaving(true)
+    setError('')
+    setMessage('')
+    try {
+      const created = await apiRequest(`${API_BASE_URL}/geography-areas/`, {
+        method: 'POST',
+        body: {
+          survey: Number(form.survey),
+          parent: form.parent ? Number(form.parent) : null,
+          level: form.level,
+          code: form.code.trim(),
+          name: form.name.trim(),
+        },
+      })
+      setMessage(`${created.name} added to the geography catalog.`)
+      setForm((current) => ({ ...current, parent: '', code: '', name: '' }))
+      setReloadKey((current) => current + 1)
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <section className="panel survey-management">
+      <div className="survey-toolbar">
+        <p style={{ margin: 0, color: '#718087', fontSize: '13px' }}>
+          Configure survey-specific regions, districts, parishes, and enumeration areas.
+        </p>
+        <button className="secondary-button" type="button" onClick={() => setReloadKey((current) => current + 1)} disabled={loading}>
+          Refresh
+        </button>
+      </div>
+      {error && <p role="alert" className="form-error">{error}</p>}
+      {message && <p role="status" className="saved-message">{message}</p>}
+      <form onSubmit={saveArea} className="collection-fields" style={{ marginBottom: '16px' }}>
+        <label>
+          Survey
+          <select name="survey" value={form.survey} onChange={updateForm} required>
+            <option value="">Select a survey</option>
+            {surveys.map((survey) => <option key={survey.id} value={survey.id}>{survey.name}</option>)}
+          </select>
+        </label>
+        <label>
+          Level
+          <select name="level" value={form.level} onChange={updateForm}>
+            {geographyLevels.map((level) => <option key={level.value} value={level.value}>{level.label}</option>)}
+          </select>
+        </label>
+        {parentLevel && (
+          <label>
+            Parent {parentLevel.label}
+            <select name="parent" value={form.parent} onChange={updateForm} required>
+              <option value="">Select parent</option>
+              {parentAreas.map((area) => <option key={area.id} value={area.id}>{area.code} · {area.name}</option>)}
+            </select>
+          </label>
+        )}
+        <label>Area code<input name="code" value={form.code} onChange={updateForm} maxLength="50" required /></label>
+        <label>Area name<input name="name" value={form.name} onChange={updateForm} maxLength="200" required /></label>
+        <button className="primary-button" type="submit" disabled={saving || !surveys.length || Boolean(parentLevel && !parentAreas.length)}>
+          {saving ? 'Saving...' : 'Add Geography Area'}
+        </button>
+      </form>
+
+      <div className="table-scroll">
+        <table>
+          <thead><tr><th>Survey</th><th>Level</th><th>Code</th><th>Name</th><th>Parent</th></tr></thead>
+          <tbody>
+            {loading ? (
+              <tr><td colSpan="5" className="empty-state">Loading geography catalog...</td></tr>
+            ) : areas.map((area) => (
+              <tr key={area.id}>
+                <td>{surveys.find((survey) => String(survey.id) === String(area.survey))?.name || '—'}</td>
+                <td>{geographyLevels.find((level) => level.value === area.level)?.label || area.level}</td>
+                <td>{area.code}</td><td>{area.name}</td><td>{area.parent_name || '—'}</td>
+              </tr>
+            ))}
+            {!loading && areas.length === 0 && (
+              <tr><td colSpan="5" className="empty-state">No geography areas have been configured.</td></tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  )
+}
+
+function SamplingFrameManagement() {
+  const [surveys, setSurveys] = useState([])
+  const [geographyAreas, setGeographyAreas] = useState([])
+  const [samplingUnits, setSamplingUnits] = useState([])
+  const [showForm, setShowForm] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  const [reloadKey, setReloadKey] = useState(0)
+  const [form, setForm] = useState({
+    survey: '',
+    geography_area: '',
+    code: '',
+    region: '',
+    district: '',
+    parish: '',
+    village_ea: '',
+    target_households: '0',
+    status: 'planned',
+    notes: '',
+  })
+
+  useEffect(() => {
+    let cancelled = false
+    async function loadData() {
+      setLoading(true)
+      setError('')
+      try {
+        const [surveyData, areaData, unitData] = await Promise.all([
+          apiRequest(`${API_BASE_URL}/surveys/`),
+          apiRequest(`${API_BASE_URL}/geography-areas/`),
+          apiRequest(`${API_BASE_URL}/sampling-units/`),
+        ])
+        if (cancelled) return
+        setSurveys(surveyData)
+        setGeographyAreas(areaData)
+        setSamplingUnits(unitData)
+        setForm((current) => ({
+          ...current,
+          survey: current.survey || (surveyData[0] ? String(surveyData[0].id) : ''),
+        }))
+      } catch (requestError) {
+        if (!cancelled) setError(requestError.message)
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    }
+    loadData()
+    return () => { cancelled = true }
+  }, [reloadKey])
+
+  function updateForm(event) {
+    const { name, value } = event.target
+    if (name === 'geography_area' && value) {
+      const selectedArea = geographyAreas.find((area) => String(area.id) === value)
+      const location = {}
+      let currentArea = selectedArea
+      while (currentArea) {
+        const fieldByLevel = {
+          region: 'region',
+          district: 'district',
+          parish: 'parish',
+          enumeration_area: 'village_ea',
+        }
+        const field = fieldByLevel[currentArea.level]
+        if (field) location[field] = currentArea.name
+        currentArea = geographyAreas.find((area) => String(area.id) === String(currentArea.parent))
+      }
+      setForm((current) => ({ ...current, geography_area: value, ...location }))
+      return
+    }
+    setForm((current) => ({
+      ...current,
+      [name]: value,
+      ...(name === 'survey'
+        ? {
+            geography_area: '',
+            region: '',
+            district: '',
+            parish: '',
+            village_ea: '',
+          }
+        : {}),
+    }))
+  }
+
+  async function saveSamplingUnit(event) {
+    event.preventDefault()
+    setSaving(true)
+    setError('')
+    setMessage('')
+    try {
+      const created = await apiRequest(`${API_BASE_URL}/sampling-units/`, {
+        method: 'POST',
+        body: {
+          ...form,
+          survey: Number(form.survey),
+          geography_area: form.geography_area ? Number(form.geography_area) : null,
+          target_households: Number(form.target_households),
+        },
+      })
+      setMessage(`Sampling unit ${created.code} added.`)
+      setForm((current) => ({
+        ...current,
+        geography_area: '',
+        code: '',
+        region: '',
+        district: '',
+        parish: '',
+        village_ea: '',
+        target_households: '0',
+        notes: '',
+      }))
+      setShowForm(false)
+      setReloadKey((current) => current + 1)
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <section className="panel survey-management">
+      <div className="survey-toolbar">
+        <p style={{ margin: 0, color: '#718087', fontSize: '13px' }}>
+          Define survey-specific enumeration areas and planned household targets.
+        </p>
+        <button className="primary-button" type="button" onClick={() => setShowForm((current) => !current)}>
+          {showForm ? 'Cancel' : '+ Add Sampling Unit'}
+        </button>
+        <button className="secondary-button" type="button" onClick={() => setReloadKey((current) => current + 1)} disabled={loading}>
+          Refresh
+        </button>
+      </div>
+      {error && <p role="alert" className="form-error">{error}</p>}
+      {message && <p role="status" className="saved-message">{message}</p>}
+
+      {showForm && (
+        <form onSubmit={saveSamplingUnit} className="collection-fields" style={{ marginBottom: '16px' }}>
+          <label>
+            Survey
+            <select name="survey" value={form.survey} onChange={updateForm} required>
+              <option value="">Select a survey</option>
+              {surveys.map((survey) => <option key={survey.id} value={survey.id}>{survey.name}</option>)}
+            </select>
+          </label>
+          <label>
+            Catalog enumeration area
+            <select name="geography_area" value={form.geography_area} onChange={updateForm}>
+              <option value="">Select from catalog (optional)</option>
+              {geographyAreas
+                .filter((area) => String(area.survey) === String(form.survey) && area.level === 'enumeration_area')
+                .map((area) => <option key={area.id} value={area.id}>{area.code} · {area.name}</option>)}
+            </select>
+          </label>
+          <label>Unit code<input name="code" value={form.code} onChange={updateForm} maxLength="50" required /></label>
+          <label>Region<input name="region" value={form.region} onChange={updateForm} required /></label>
+          <label>District<input name="district" value={form.district} onChange={updateForm} required /></label>
+          <label>Parish<input name="parish" value={form.parish} onChange={updateForm} required /></label>
+          <label>EA / Village<input name="village_ea" value={form.village_ea} onChange={updateForm} required /></label>
+          <label>Target households<input name="target_households" type="number" min="0" value={form.target_households} onChange={updateForm} required /></label>
+          <label>
+            Status
+            <select name="status" value={form.status} onChange={updateForm}>
+              <option value="planned">Planned</option><option value="active">Active</option><option value="completed">Completed</option>
+            </select>
+          </label>
+          <label>Notes<textarea name="notes" value={form.notes} onChange={updateForm} rows="2" /></label>
+          <button className="primary-button" type="submit" disabled={saving || !surveys.length}>
+            {saving ? 'Saving...' : 'Save Sampling Unit'}
+          </button>
+        </form>
+      )}
+
+      <div className="table-scroll">
+        <table>
+          <thead><tr><th>Survey</th><th>Code</th><th>Region</th><th>District</th><th>Parish</th><th>EA / Village</th><th>Households</th><th>Status</th></tr></thead>
+          <tbody>
+            {loading ? (
+              <tr><td colSpan="8" className="empty-state">Loading sampling units...</td></tr>
+            ) : samplingUnits.map((unit) => (
+              <tr key={unit.id}>
+                <td>{surveys.find((survey) => String(survey.id) === String(unit.survey))?.name || '—'}</td>
+                <td>{unit.code}</td><td>{unit.region}</td><td>{unit.district}</td><td>{unit.parish}</td><td>{unit.village_ea}</td>
+                <td>{unit.household_count} / {unit.target_households || '—'}</td>
+                <td>{unit.status.replaceAll('_', ' ')}</td>
+              </tr>
+            ))}
+            {!loading && samplingUnits.length === 0 && (
+              <tr><td colSpan="8" className="empty-state">No sampling units have been configured.</td></tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  )
+}
+
 function RespondentManagement() {
   const [search, setSearch] = useState('')
   const [selectedSurvey, setSelectedSurvey] = useState('All surveys')
@@ -3161,8 +4543,168 @@ function Settings() {
   )
 }
 
+function LoginPage({ onLogin }) {
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+
+  async function submitLogin(event) {
+    event.preventDefault()
+    setError('')
+    setSubmitting(true)
+
+    try {
+      await onLogin(username, password)
+    } catch (loginError) {
+      setError(loginError.message)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <main className="auth-screen">
+      <section className="auth-card">
+        <div className="brand auth-brand">
+          <strong>NSDMAP</strong>
+          <span>Survey Data Platform</span>
+        </div>
+        <h1>Sign in</h1>
+        <p>Use your survey platform account to continue.</p>
+        <form className="auth-form" onSubmit={submitLogin}>
+          <label>
+            Username
+            <input
+              autoComplete="username"
+              name="username"
+              onChange={(event) => setUsername(event.target.value)}
+              required
+              value={username}
+            />
+          </label>
+          <label>
+            Password
+            <input
+              autoComplete="current-password"
+              name="password"
+              onChange={(event) => setPassword(event.target.value)}
+              required
+              type="password"
+              value={password}
+            />
+          </label>
+          {error && <p className="auth-error" role="alert">{error}</p>}
+          <button className="primary-button" disabled={submitting} type="submit">
+            {submitting ? 'Signing in…' : 'Sign in'}
+          </button>
+        </form>
+      </section>
+    </main>
+  )
+}
+
 function App() {
   const [activePage, setActivePage] = useState('Dashboard')
+  const [currentUser, setCurrentUser] = useState(null)
+  const [authLoading, setAuthLoading] = useState(true)
+  const [authError, setAuthError] = useState('')
+
+  useEffect(() => {
+    let cancelled = false
+
+    async function restoreSession() {
+      try {
+        await apiRequest(`${API_BASE_URL}/auth/csrf/`)
+        const user = await apiRequest(`${API_BASE_URL}/auth/me/`)
+        if (!cancelled) {
+          setCurrentUser(user)
+          try {
+            localStorage.setItem(LAST_USERNAME_STORAGE_KEY, user.username)
+          } catch (storageError) {
+            console.error('Could not remember the username for offline draft access.', storageError)
+          }
+        }
+      } catch (error) {
+        if (!cancelled && !error.status) {
+          try {
+            const username = localStorage.getItem(LAST_USERNAME_STORAGE_KEY)
+            if (username) {
+              setCurrentUser({ username, full_name: username, offline: true })
+              setActivePage('Data Collection')
+            } else {
+              setAuthError(error.message)
+            }
+          } catch (storageError) {
+            console.error('Could not restore local identity for offline draft access.', storageError)
+            setAuthError(error.message)
+          }
+        } else if (!cancelled && error.status !== 401) {
+          setAuthError(error.message)
+        }
+      } finally {
+        if (!cancelled) setAuthLoading(false)
+      }
+    }
+
+    restoreSession()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  async function signIn(username, password) {
+    const result = await apiRequest(`${API_BASE_URL}/auth/login/`, {
+      method: 'POST',
+      body: { username, password },
+    })
+    setCurrentUser(result.user)
+    setAuthError('')
+    try {
+      localStorage.setItem(LAST_USERNAME_STORAGE_KEY, result.user.username)
+    } catch (storageError) {
+      console.error('Could not remember the username for offline draft access.', storageError)
+    }
+  }
+
+  async function signOut() {
+    if (currentUser.offline) {
+      setCurrentUser(null)
+      try {
+        localStorage.removeItem(LAST_USERNAME_STORAGE_KEY)
+      } catch (storageError) {
+        console.error('Could not clear the local offline identity.', storageError)
+      }
+      return
+    }
+    try {
+      await apiRequest(`${API_BASE_URL}/auth/logout/`, {
+        method: 'POST',
+        body: {},
+      })
+      setCurrentUser(null)
+      try {
+        localStorage.removeItem(LAST_USERNAME_STORAGE_KEY)
+      } catch (storageError) {
+        console.error('Could not clear the local offline identity.', storageError)
+      }
+    } catch (error) {
+      setAuthError(error.message)
+    }
+  }
+
+  if (authLoading) {
+    return <main className="auth-screen"><p>Checking your session…</p></main>
+  }
+
+  if (!currentUser) {
+    return (
+      <>
+        {authError && <p className="auth-error auth-global-error" role="alert">{authError}</p>}
+        <LoginPage onLogin={signIn} />
+      </>
+    )
+  }
 
   return (
     <div className="app-shell">
@@ -3190,12 +4732,15 @@ function App() {
         <header className="topbar">
           <h1>{activePage}</h1>
           <div className="topbar-actions">
+            {currentUser.offline && <span className="offline-user-status" role="status">Offline · encrypted drafts only</span>}
             <button type="button" aria-label="Notifications">♧</button>
-            <button className="user-button" type="button">User Name⌄</button>
+            <span className="user-button">{currentUser.full_name}</span>
+            <button className="user-button" onClick={signOut} type="button">Sign out</button>
           </div>
         </header>
 
         <section className="page-content">
+          {authError && <p className="auth-error" role="alert">{authError}</p>}
           <div className="page-heading">
             <div>
               <h2>{activePage}</h2>
@@ -3209,8 +4754,14 @@ function App() {
             <SurveyManagement />
           ) : activePage === 'Questionnaires' ? (
             <QuestionnaireBuilder />
+          ) : activePage === 'Geography' ? (
+            <GeographyManagement />
+          ) : activePage === 'Sampling Frame' ? (
+            <SamplingFrameManagement />
+          ) : activePage === 'Field Operations' ? (
+            <FieldOperationsManagement />
           ) : activePage === 'Data Collection' ? (
-            <DataCollection />
+            <DataCollection userId={currentUser.username} />
           ) : activePage === 'Households' ? (
             <HouseholdManagement />
           ) : activePage === 'Respondents' ? (
